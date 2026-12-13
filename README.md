@@ -23,8 +23,7 @@ It currently includes:
 
 The design and its alternatives are explained in detail in
 [docs/design.md](docs/design.md). A frontend, Docker implementation, external
-database, message broker, and cloud deployment are intentionally not included
-yet.
+database, message broker, and cloud deployment remain future work.
 
 ## Requirements
 
