@@ -1,0 +1,11 @@
+.git
+.gitignore
+.github
+.vscode
+data
+*.jsonl
+docs
+k8s
+README.md
+compose.yaml
+Dockerfile

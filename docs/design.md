@@ -5,10 +5,10 @@ written for readers who are new to search engines and distributed systems. It
 explains what each part does, why this design was selected, what alternatives
 were considered, and where a reasonable reader might disagree.
 
-The implementation is intentionally a backend-only foundation. It does not
-include a frontend, Docker configuration, a production deployment, or a claim
-that a single developer machine can reproduce the throughput numbers described
-by the reference projects.
+The implementation is intentionally a backend-only foundation. It includes a
+local Docker Compose stack and Kubernetes manifests, but not a frontend, a
+production-ready cloud deployment, or a claim that one developer machine can
+reproduce the throughput numbers described by the reference projects.
 
 ## 1. Goals, boundaries, and vocabulary
 
@@ -23,14 +23,15 @@ by the reference projects.
 - Keep indexed documents on disk so a shard can rebuild its search structures
   after a restart.
 - Make the request and data flows visible through small JSON APIs.
-- Keep the first installation and development loop manageable without Docker
-  or mandatory Redis, Kafka, PostgreSQL, or etcd services.
+- Support both a direct Go development loop and a containerized local cluster,
+  without requiring Redis, Kafka, PostgreSQL, or etcd.
 - Explain the trade-offs in terms that can be challenged and revisited.
 
 ### Not goals for this first backend
 
-- A browser UI, Docker files, Kubernetes, cloud deployment, or an admin
-  dashboard.
+- A browser UI, a managed cloud deployment, or an admin dashboard. The
+  included Kubernetes resources are a starting point, not a production
+  operations platform.
 - Web-wide crawling at unrestricted scale. Crawling has to be bounded and
   polite, and a user must have permission to crawl the sites they submit.
 - A production-grade distributed consensus system or zero-downtime shard
@@ -632,3 +633,69 @@ Revisit the design when one of these becomes true:
 
 The intention is to keep each future change tied to evidence rather than
 adopting every component from the references at once.
+
+## 14. Container and Kubernetes packaging
+
+### One image for all processes
+
+The Dockerfile compiles the coordinator, shard, and crawler worker as static Go
+binaries, then copies them into one small distroless runtime image. A single
+image avoids three mostly identical build pipelines; Compose and Kubernetes
+select the process by command. The image runs as UID/GID 65532, has no shell or
+package manager, and carries the system certificate bundle needed by crawler
+HTTPS requests. Its `/data` directory is owned by that non-root user so a new
+Docker named volume can be initialized with usable permissions.
+
+Each process writes only under `/data`. Compose and Kubernetes mount persistent
+storage there while making the rest of the container filesystem read-only.
+This keeps document logs and the crawl queue out of the disposable container
+layer. The image includes all three executables, trading a small amount of
+duplicate bytes per running container for a simpler, consistent release unit.
+
+### Docker Compose for a local cluster
+
+Compose runs two shards, one coordinator, and one crawler worker on a private
+container network. Each shard and the coordinator have separate named volumes.
+Only the coordinator's HTTP port is published to the host, bound to loopback;
+shard APIs are not published. The worker token is supplied through an
+environment variable and must not be committed in a `.env` file or source
+control. An Ollama container is behind an opt-in Compose profile, so the default
+stack does not make ingestion depend on an embedding service.
+
+Compose startup ordering only waits for containers to start, not for them to be
+healthy. The coordinator handles shard failures explicitly, and the worker
+continues polling. For a real deployment, add suitable readiness-aware
+orchestration and operational monitoring instead of treating `depends_on` as a
+health guarantee.
+
+### Kubernetes resource choices
+
+The two shards are a `StatefulSet` behind a headless service. Their ordinal DNS
+names give the coordinator stable addresses, and each ordinal gets its own
+`ReadWriteOnce` claim. This matches the current fixed shard ordering. Scaling
+or replacing this with an arbitrary Deployment would change placement and
+could mix or lose the relationship between shard identity and its data.
+
+The coordinator has one replica and a persistent volume for its crawl queue.
+Its in-memory cache and queue are not shared, and there is no consensus or
+leader-election design, so adding replicas would not make it highly available
+or correct. A single crawler worker is the default because its per-host delay
+is process-local; scaling workers can increase the combined request rate to a
+host.
+
+The coordinator's readiness probe uses `/health`, which returns unavailable
+when a shard is down. Its liveness probe checks only the listening TCP port:
+restarting a responsive coordinator because a dependency is briefly offline
+would not repair that dependency and can cause needless restart loops. Shards
+use their local `/health` endpoint for both probes. All workloads use a
+non-root UID, dropped Linux capabilities, no privilege escalation, a
+read-only root filesystem, no automatically mounted Kubernetes API token, and
+the RuntimeDefault seccomp profile. Storage requests and CPU/memory limits are
+conservative examples, not sizing promises.
+
+The manifests create internal `ClusterIP` services and no Ingress. The APIs use
+plain HTTP, and the worker bearer token is not safe over an untrusted network.
+Before external exposure, add TLS, authentication appropriate to the API,
+NetworkPolicies, secret encryption/RBAC, backups, and cluster-specific
+monitoring. A default StorageClass is also required unless storage classes are
+selected explicitly in the PVC templates.

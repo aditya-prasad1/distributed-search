@@ -20,14 +20,19 @@ It currently includes:
   crawl task submission.
 - Optional semantic search using locally hosted Ollama embeddings, cosine
   vector retrieval, and hybrid keyword/semantic ranking.
+- A non-root Docker image, persistent Docker Compose stack, and Kubernetes
+  manifests for two stateful shards, one coordinator, and one crawler worker.
 
 The design and its alternatives are explained in detail in
-[docs/design.md](docs/design.md). A frontend, Docker implementation, external
-database, message broker, and cloud deployment remain future work.
+[docs/design.md](docs/design.md). A frontend, external database, message
+broker, and production cloud deployment remain future work.
 
 ## Requirements
 
 - Go 1.24 or newer.
+- Optional container deployment: Docker with the Compose plugin.
+- Optional Kubernetes deployment: `kubectl` and a cluster with a default
+  dynamic `StorageClass` (or manually provisioned persistent volumes).
 - Optional semantic search: [Ollama](https://ollama.com/) and an embedding
   model such as `all-minilm`.
 - For crawling: network access to the public websites you are authorized to
@@ -177,6 +182,108 @@ The local APIs use plain HTTP and shards do not authenticate each other.
 Defaults bind to loopback. Do not expose coordinator, shard, or worker
 endpoints on an untrusted network; use TLS and firewall/service access controls
 before running across hosts.
+
+## Run with Docker Compose
+
+The Compose stack builds one small, non-root image and runs two persistent
+shards, the coordinator, and one crawler worker. Only the coordinator is
+published to the host, bound to loopback; shard ports remain internal to the
+Compose network. Create a private worker token in PowerShell, then start the
+stack:
+
+```powershell
+$tokenBytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($tokenBytes)
+$rng.Dispose()
+$env:CRAWL_WORKER_TOKEN = [BitConverter]::ToString($tokenBytes).Replace("-", "").ToLowerInvariant()
+docker compose up --build -d
+docker compose ps
+curl.exe "http://127.0.0.1:8080/health"
+```
+
+Container data is kept in named volumes across restarts. `docker compose down`
+stops and removes containers but keeps the volumes. Only use
+`docker compose down -v` when you intentionally want to delete indexed data,
+the crawl queue, and any local Ollama model data.
+Compose starts dependent containers in order but does not wait for shard
+readiness, so `/health` can briefly return unavailable while the shards start.
+
+Semantic search can use an Ollama container in the optional `semantic` profile.
+Set the endpoint/model before starting that profile, then download the model:
+
+```powershell
+$env:OLLAMA_URL = "http://ollama:11434"
+$env:EMBEDDING_MODEL = "all-minilm"
+docker compose --profile semantic up --build -d
+docker compose --profile semantic exec ollama ollama pull all-minilm
+```
+
+The model download must finish before embedding-based ingestion or semantic
+queries will work. Without the profile and `OLLAMA_URL`, BM25 and caller-
+supplied vector search remain available.
+
+## Deploy to Kubernetes
+
+The [k8s/](k8s/) Kustomize base deploys a two-replica shard `StatefulSet` with
+one persistent volume per shard, a single coordinator with a persistent crawl
+queue, and one crawler worker. It uses a headless service for stable shard
+addresses and cluster-internal `ClusterIP` services; it does not create an
+Ingress, TLS configuration, or public shard endpoint.
+
+Build the image and make it available to your cluster. For Docker Desktop, build
+it locally; for `kind` or `minikube`, load the image into that cluster:
+
+```powershell
+docker build -t distributed-search:local .
+kind load docker-image distributed-search:local
+# Or, instead: minikube image load distributed-search:local
+```
+
+For a remote cluster, push the image to a registry the cluster can access and
+replace `distributed-search:local` in the Kubernetes manifests with that
+registry image and tag.
+
+Create the namespace and worker credential before applying the workloads:
+
+```powershell
+kubectl apply -f k8s/namespace.yaml
+$tokenBytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($tokenBytes)
+$rng.Dispose()
+$env:CRAWL_WORKER_TOKEN = [BitConverter]::ToString($tokenBytes).Replace("-", "").ToLowerInvariant()
+kubectl create secret generic crawl-worker-auth `
+  --namespace distributed-search `
+  --from-literal="token=$env:CRAWL_WORKER_TOKEN"
+kubectl apply -k k8s
+kubectl get pods,services,pvc --namespace distributed-search
+```
+
+The token is not stored in the repository. Kubernetes Secrets are base64-
+encoded, not automatically encrypted; configure encryption at rest and limit
+RBAC access in a real cluster. The manifests expect a default StorageClass for
+the shard and coordinator PVCs. If your cluster has no default, set
+`storageClassName` in the PVC templates to a class available in your cluster.
+
+Access the coordinator locally using port-forwarding:
+
+```powershell
+kubectl port-forward --namespace distributed-search service/coordinator 8080:8080
+```
+
+Then send requests to `http://127.0.0.1:8080`. To use an external or separately
+deployed Ollama service, set `OLLAMA_URL` in the `coordinator-config`
+ConfigMap, verify `EMBEDDING_MODEL`, and restart the coordinator deployment.
+
+The shard count and order in the coordinator arguments must match the StatefulSet
+ordinals. Do not scale or rename the StatefulSet without reindexing: this
+prototype uses fixed hash partitioning and does not rebalance documents.
+Keep the coordinator at one replica because its cache and crawl queue are not
+shared between replicas. Keep the crawler at one replica unless you account
+for the fact that per-host crawl delays are local to each worker process.
+Resource requests and limits in these manifests are starting values; size them
+for your corpus and query load.
 
 ## API reference
 

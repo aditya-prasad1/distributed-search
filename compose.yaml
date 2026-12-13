@@ -1,0 +1,91 @@
+x-app: &app
+  image: distributed-search:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  init: true
+  read_only: true
+  user: "65532:65532"
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+services:
+  shard-0:
+    <<: *app
+    command:
+      - /app/shard
+      - -listen
+      - 0.0.0.0:8081
+      - -data
+      - /data/documents.jsonl
+    expose:
+      - "8081"
+    volumes:
+      - shard-0-data:/data
+
+  shard-1:
+    <<: *app
+    command:
+      - /app/shard
+      - -listen
+      - 0.0.0.0:8081
+      - -data
+      - /data/documents.jsonl
+    expose:
+      - "8081"
+    volumes:
+      - shard-1-data:/data
+
+  coordinator:
+    <<: *app
+    command:
+      - /app/coordinator
+      - -listen
+      - 0.0.0.0:8080
+      - -shards
+      - http://shard-0:8081,http://shard-1:8081
+      - -crawl-queue
+      - /data/crawl-queue.jsonl
+      - -ollama-url
+      - ${OLLAMA_URL:-}
+      - -embedding-model
+      - ${EMBEDDING_MODEL:-all-minilm}
+      - -embedding-timeout
+      - ${EMBEDDING_TIMEOUT:-30s}
+    depends_on:
+      - shard-0
+      - shard-1
+    environment:
+      CRAWL_WORKER_TOKEN: ${CRAWL_WORKER_TOKEN:?Set CRAWL_WORKER_TOKEN before starting Compose}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - coordinator-data:/data
+
+  crawler-worker:
+    <<: *app
+    command:
+      - /app/crawler-worker
+      - -coordinator
+      - http://coordinator:8080
+    depends_on:
+      - coordinator
+    environment:
+      CRAWL_WORKER_TOKEN: ${CRAWL_WORKER_TOKEN:?Set CRAWL_WORKER_TOKEN before starting Compose}
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles:
+      - semantic
+    expose:
+      - "11434"
+    restart: unless-stopped
+    volumes:
+      - ollama-data:/root/.ollama
+
+volumes:
+  coordinator-data:
+  shard-0-data:
+  shard-1-data:
+  ollama-data:

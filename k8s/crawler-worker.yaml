@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crawler-worker
+  namespace: distributed-search
+  labels:
+    app.kubernetes.io/name: crawler-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: crawler-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: crawler-worker
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: crawler-worker
+          image: distributed-search:local
+          imagePullPolicy: IfNotPresent
+          command:
+            - /app/crawler-worker
+          args:
+            - -coordinator
+            - http://coordinator:8080
+          env:
+            - name: CRAWL_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: crawl-worker-auth
+                  key: token
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
