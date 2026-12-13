@@ -138,3 +138,38 @@ func TestFetcherRejectsRedirectToPrivateAddress(t *testing.T) {
 		t.Fatalf("made %d requests, want robots request and original page only", requests)
 	}
 }
+
+func TestFetcherReadsRobotsAndExtractsPageWithoutExternalNetwork(t *testing.T) {
+	fetcher, err := NewFetcher(FetchConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := make([]string, 0)
+	fetcher.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requests = append(requests, request.URL.Path)
+		status := http.StatusNotFound
+		header := make(http.Header)
+		body := ""
+		if request.URL.Path == "/page" {
+			status = http.StatusOK
+			header.Set("Content-Type", "text/html; charset=utf-8")
+			body = "<html><head><title>Fetched</title></head><body><p>Searchable body</p></body></html>"
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     header,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    request,
+		}, nil
+	})
+	page, err := fetcher.Fetch(context.Background(), "http://8.8.8.8/page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Title != "Fetched" || page.Content != "Searchable body" {
+		t.Fatalf("unexpected fetched page: %+v", page)
+	}
+	if len(requests) != 2 || requests[0] != "/robots.txt" || requests[1] != "/page" {
+		t.Fatalf("requests = %#v, want robots then page", requests)
+	}
+}

@@ -69,11 +69,14 @@ func NewFetcher(config FetchConfig) (*Fetcher, error) {
 	if strings.ContainsAny(config.UserAgent, "\r\n") || len(config.UserAgent) > 256 {
 		return nil, errors.New("crawler user agent is invalid")
 	}
+	if config.Timeout > 5*time.Minute {
+		return nil, errors.New("crawler timeout cannot exceed 5 minutes")
+	}
 	if config.Timeout <= 0 {
 		config.Timeout = 15 * time.Second
 	}
-	if config.HostDelay < 0 {
-		return nil, errors.New("crawler host delay cannot be negative")
+	if config.HostDelay < 0 || config.HostDelay > 24*time.Hour {
+		return nil, errors.New("crawler host delay must be between 0 and 24 hours")
 	}
 	if config.RobotsTTL <= 0 {
 		config.RobotsTTL = time.Hour
@@ -542,7 +545,7 @@ func extractPage(pageURL string, body []byte) (Page, error) {
 				link, err := base.Parse(strings.TrimSpace(href))
 				if err == nil && (link.Scheme == "http" || link.Scheme == "https") {
 					canonical, err := model.CanonicalizeURL(link.String())
-					if err == nil && canonical != pageURL {
+					if err == nil && canonical != pageURL && len(page.Links) < 1000 {
 						page.Links = append(page.Links, canonical)
 					}
 				}

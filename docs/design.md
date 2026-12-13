@@ -38,6 +38,8 @@ by the reference projects.
 - Guaranteed exactly-once crawling. A worker can crash after fetching a page
   but before telling the coordinator, so leases and idempotent writes provide
   at-least-once delivery instead.
+- Encrypted inter-service traffic. The local development endpoints use plain
+  HTTP; a real multi-host deployment must add TLS and network access controls.
 
 ### Vocabulary
 
@@ -370,8 +372,9 @@ service and invalidation/serialization concerns. Add it when measurements show
 the in-process cache or multiple coordinators are insufficient.
 
 Cache loss on restart is expected. The cache is bounded so arbitrary query
-traffic cannot grow process memory forever. Cache hits, misses, evictions, and
-invalidations should be visible in stats. A cache entry's reported duration is
+traffic cannot grow process memory forever. Cache hits, misses, capacity
+evictions, write invalidations, and current entries are visible in stats. A
+cache entry's reported duration is
 the current request duration, not a replay of the original request's latency.
 
 ## 8. Crawling and ingestion
@@ -461,6 +464,11 @@ cannot be opened; they should not pretend to be healthy with an empty index.
 - Restrict crawler URLs and re-check redirect targets and resolved IPs.
 - Keep crawler-internal claim/complete routes behind a shared secret and avoid
   logging that secret.
+- Treat shard-to-coordinator and coordinator-to-shard HTTP as trusted-network
+  traffic. The worker bearer token is not safe to send over an untrusted
+  network without TLS. Bind services to loopback/private interfaces or put
+  them behind a TLS-terminating trusted proxy, firewall direct shard routes,
+  and do not expose the shard API publicly.
 - Do not expose a crawler worker directly to an untrusted public network.
 - Do not add authentication for public search until the intended user model is
   known; this is a public-read prototype API.
@@ -519,6 +527,9 @@ Revisit the design when one of these becomes true:
   protocol; static modulo hashing is not enough.
 - **Coordinator availability matters:** replicate coordinator state and choose
   a consensus/leader or stateless coordination design.
+- **Services must communicate over an untrusted network:** add TLS, certificate
+  verification, service identity, and a deployment-specific authentication
+  policy for shard and coordinator calls.
 - **Crawl queue throughput becomes a bottleneck:** move to Kafka or another
   durable broker.
 - **Multiple coordinators are needed:** move cache and queue state out of one

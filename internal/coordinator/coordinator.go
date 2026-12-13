@@ -44,17 +44,18 @@ type Config struct {
 }
 
 type Coordinator struct {
-	shards        []Shard
-	cache         *queryCache
-	requestLimit  time.Duration
-	queue         *crawl.Queue
-	maxCrawlDepth int
-	workerToken   string
-	searches      atomic.Uint64
-	writes        atomic.Uint64
-	cacheVersion  atomic.Uint64
-	flightMu      sync.Mutex
-	flights       map[string]*searchFlight
+	shards             []Shard
+	cache              *queryCache
+	requestLimit       time.Duration
+	queue              *crawl.Queue
+	maxCrawlDepth      int
+	workerToken        string
+	searches           atomic.Uint64
+	writes             atomic.Uint64
+	cacheVersion       atomic.Uint64
+	cacheInvalidations atomic.Uint64
+	flightMu           sync.Mutex
+	flights            map[string]*searchFlight
 }
 
 type searchFlight struct {
@@ -281,6 +282,7 @@ func (c *Coordinator) Upsert(ctx context.Context, input model.Document) error {
 	}
 	c.writes.Add(1)
 	c.cacheVersion.Add(1)
+	c.cacheInvalidations.Add(1)
 	c.cache.Clear()
 	return nil
 }
@@ -310,16 +312,18 @@ func (c *Coordinator) ShardStatuses(ctx context.Context) []ShardStatus {
 }
 
 type AggregateStats struct {
-	ShardCount    int              `json:"shard_count"`
-	HealthyShards int              `json:"healthy_shards"`
-	DocumentCount int              `json:"document_count"`
-	Searches      uint64           `json:"searches"`
-	Writes        uint64           `json:"writes"`
-	CacheHits     uint64           `json:"cache_hits"`
-	CacheMisses   uint64           `json:"cache_misses"`
-	CacheEntries  int              `json:"cache_entries"`
-	Timestamp     time.Time        `json:"timestamp"`
-	Crawl         crawl.QueueStats `json:"crawl"`
+	ShardCount         int              `json:"shard_count"`
+	HealthyShards      int              `json:"healthy_shards"`
+	DocumentCount      int              `json:"document_count"`
+	Searches           uint64           `json:"searches"`
+	Writes             uint64           `json:"writes"`
+	CacheHits          uint64           `json:"cache_hits"`
+	CacheMisses        uint64           `json:"cache_misses"`
+	CacheEvictions     uint64           `json:"cache_evictions"`
+	CacheInvalidations uint64           `json:"cache_invalidations"`
+	CacheEntries       int              `json:"cache_entries"`
+	Timestamp          time.Time        `json:"timestamp"`
+	Crawl              crawl.QueueStats `json:"crawl"`
 }
 
 func (c *Coordinator) Stats(ctx context.Context) (AggregateStats, error) {
@@ -332,15 +336,16 @@ func (c *Coordinator) Stats(ctx context.Context) (AggregateStats, error) {
 		return AggregateStats{}, fmt.Errorf("%w: %v", ErrShardUnavailable, err)
 	}
 	var documents int
-	for _, shard := range shards {
-		documents += shard.DocumentCount
+	for _, shardStats := range shards {
+		documents += shardStats.DocumentCount
 	}
-	hits, misses, entries := c.cache.Counts()
+	hits, misses, evictions, entries := c.cache.Counts()
 	healthy := len(c.ShardStatuses(ctx))
 	return AggregateStats{
 		ShardCount: len(c.shards), HealthyShards: healthy, DocumentCount: documents,
 		Searches: c.searches.Load(), Writes: c.writes.Load(),
-		CacheHits: hits, CacheMisses: misses, CacheEntries: entries,
+		CacheHits: hits, CacheMisses: misses, CacheEvictions: evictions,
+		CacheInvalidations: c.cacheInvalidations.Load(), CacheEntries: entries,
 		Timestamp: time.Now().UTC(), Crawl: c.CrawlStats(),
 	}, nil
 }
@@ -405,7 +410,7 @@ func (c *Coordinator) CompleteCrawlTask(ctx context.Context, report CrawlReport,
 	if err != nil {
 		return err
 	}
-	if task.Status != "leased" || task.LeaseToken != report.LeaseToken {
+	if task.Status != "leased" || task.LeaseToken != report.LeaseToken || !task.LeaseUntil.After(now) {
 		return crawl.ErrInvalidLease
 	}
 	if err := c.Upsert(ctx, doc); err != nil {

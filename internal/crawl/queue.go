@@ -66,11 +66,20 @@ func OpenQueue(config QueueConfig) (*Queue, error) {
 	if config.Path == "" {
 		return nil, errors.New("crawl queue path is required")
 	}
+	if config.MaxTasks > 1000000 {
+		return nil, errors.New("crawl queue capacity cannot exceed 1000000 tasks")
+	}
 	if config.MaxTasks < 1 {
 		config.MaxTasks = 100000
 	}
+	if config.MaxAttempts > 20 {
+		return nil, errors.New("crawl attempts cannot exceed 20")
+	}
 	if config.MaxAttempts < 1 {
 		config.MaxAttempts = 3
+	}
+	if config.LeaseTime > 24*time.Hour {
+		return nil, errors.New("crawl lease time cannot exceed 24 hours")
 	}
 	if config.LeaseTime <= 0 {
 		config.LeaseTime = 2 * time.Minute
@@ -384,6 +393,9 @@ func (q *Queue) CompleteAndEnqueue(rawURL, token string, discovered []string, de
 	if token == "" || task.LeaseToken != token {
 		return ErrInvalidLease
 	}
+	if !task.LeaseUntil.After(now) {
+		return ErrInvalidLease
+	}
 	task.Status = "completed"
 	task.LeaseToken = ""
 	task.LeaseUntil = time.Time{}
@@ -399,7 +411,7 @@ func (q *Queue) CompleteAndEnqueue(rawURL, token string, discovered []string, de
 			continue
 		}
 		if outstanding >= q.maxTasks {
-			return ErrQueueFull
+			break
 		}
 		newTasks = append(newTasks, Task{URL: link, Depth: depth, Status: "queued"})
 		outstanding++
@@ -428,6 +440,9 @@ func (q *Queue) Fail(rawURL, token, message string, permanent bool, now time.Tim
 		return ErrNoActiveLease
 	}
 	if token == "" || task.LeaseToken != token {
+		return ErrInvalidLease
+	}
+	if !task.LeaseUntil.After(now) {
 		return ErrInvalidLease
 	}
 	task.LastError = message

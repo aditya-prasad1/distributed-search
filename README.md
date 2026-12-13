@@ -116,6 +116,11 @@ destinations resolving to private or special-purpose IP ranges are refused.
 It does not execute JavaScript. Run workers only in a network environment with
 appropriate outbound restrictions.
 
+The local APIs use plain HTTP and shards do not authenticate each other.
+Defaults bind to loopback. Do not expose coordinator, shard, or worker
+endpoints on an untrusted network; use TLS and firewall/service access controls
+before running across hosts.
+
 ## API reference
 
 ### Coordinator
@@ -168,6 +173,7 @@ cmd/crawler-worker:
   -token         worker secret; prefer CRAWL_WORKER_TOKEN env var
   -user-agent    HTTP User-Agent sent by the crawler
   -host-delay    minimum interval between same-host requests
+  -robots-ttl    time to cache robots.txt decisions
   -fetch-timeout per-page request timeout
   -max-bytes     maximum HTML response size
   -poll-interval delay when the task queue is empty

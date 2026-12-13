@@ -4,6 +4,8 @@ import (
 	"container/list"
 	"sync"
 	"time"
+
+	"distributed-search/internal/search"
 )
 
 type cacheEntry struct {
@@ -14,13 +16,14 @@ type cacheEntry struct {
 }
 
 type queryCache struct {
-	mu       sync.Mutex
-	capacity int
-	ttl      time.Duration
-	entries  map[string]*list.Element
-	order    *list.List
-	hits     uint64
-	misses   uint64
+	mu        sync.Mutex
+	capacity  int
+	ttl       time.Duration
+	entries   map[string]*list.Element
+	order     *list.List
+	hits      uint64
+	misses    uint64
+	evictions uint64
 }
 
 func newQueryCache(capacity int, ttl time.Duration) *queryCache {
@@ -55,7 +58,7 @@ func (c *queryCache) Get(key string, version uint64) (SearchResponse, bool) {
 	}
 	c.order.MoveToFront(element)
 	c.hits++
-	return entry.value, true
+	return cloneSearchResponse(entry.value), true
 }
 
 func (c *queryCache) Set(key string, value SearchResponse, version uint64) {
@@ -63,21 +66,27 @@ func (c *queryCache) Set(key string, value SearchResponse, version uint64) {
 	defer c.mu.Unlock()
 	if element := c.entries[key]; element != nil {
 		entry := element.Value.(*cacheEntry)
-		entry.value = value
+		entry.value = cloneSearchResponse(value)
 		entry.expiresAt = time.Now().Add(c.ttl)
 		entry.version = version
 		c.order.MoveToFront(element)
 		return
 	}
 	element := c.order.PushFront(&cacheEntry{
-		key: key, value: value, expiresAt: time.Now().Add(c.ttl), version: version,
+		key: key, value: cloneSearchResponse(value), expiresAt: time.Now().Add(c.ttl), version: version,
 	})
 	c.entries[key] = element
 	if c.order.Len() > c.capacity {
 		oldest := c.order.Back()
 		delete(c.entries, oldest.Value.(*cacheEntry).key)
 		c.order.Remove(oldest)
+		c.evictions++
 	}
+}
+
+func cloneSearchResponse(response SearchResponse) SearchResponse {
+	response.Results = append([]search.Hit(nil), response.Results...)
+	return response
 }
 
 func (c *queryCache) Clear() {
@@ -87,8 +96,8 @@ func (c *queryCache) Clear() {
 	c.order.Init()
 }
 
-func (c *queryCache) Counts() (uint64, uint64, int) {
+func (c *queryCache) Counts() (uint64, uint64, uint64, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.hits, c.misses, len(c.entries)
+	return c.hits, c.misses, c.evictions, len(c.entries)
 }
