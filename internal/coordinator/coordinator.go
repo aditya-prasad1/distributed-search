@@ -2,9 +2,10 @@ package coordinator
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"sort"
 	"strconv"
@@ -13,27 +14,47 @@ import (
 	"sync/atomic"
 	"time"
 
+	"distributed-search/internal/crawl"
 	"distributed-search/internal/model"
 	"distributed-search/internal/search"
 )
 
-var ErrShardUnavailable = errors.New("one or more shards are unavailable")
+var (
+	ErrShardUnavailable = errors.New("one or more shards are unavailable")
+	ErrCrawlDisabled    = errors.New("crawler API is not enabled")
+)
+
+const (
+	maxSearchPage    = 1000
+	maxSearchSize    = 100
+	maxSearchResults = 1000
+)
 
 type Config struct {
-	Shards       []Shard
-	CacheEntries int
-	CacheTTL     time.Duration
-	RequestLimit time.Duration
+	Shards           []Shard
+	CacheEntries     int
+	CacheTTL         time.Duration
+	RequestLimit     time.Duration
+	CrawlQueuePath   string
+	CrawlMaxTasks    int
+	CrawlMaxAttempts int
+	CrawlLeaseTime   time.Duration
+	CrawlMaxDepth    int
+	WorkerToken      string
 }
 
 type Coordinator struct {
-	shards       []Shard
-	cache        *queryCache
-	requestLimit time.Duration
-	searches     atomic.Uint64
-	writes       atomic.Uint64
-	flightMu     sync.Mutex
-	flights      map[string]*searchFlight
+	shards        []Shard
+	cache         *queryCache
+	requestLimit  time.Duration
+	queue         *crawl.Queue
+	maxCrawlDepth int
+	workerToken   string
+	searches      atomic.Uint64
+	writes        atomic.Uint64
+	cacheVersion  atomic.Uint64
+	flightMu      sync.Mutex
+	flights       map[string]*searchFlight
 }
 
 type searchFlight struct {
@@ -56,15 +77,41 @@ func New(config Config) (*Coordinator, error) {
 	if len(config.Shards) == 0 {
 		return nil, errors.New("at least one shard must be configured")
 	}
+	if config.WorkerToken != "" {
+		if len(config.WorkerToken) < 16 || len(config.WorkerToken) > 256 {
+			return nil, errors.New("crawler worker token must be between 16 and 256 bytes")
+		}
+		for _, character := range config.WorkerToken {
+			if character < 0x21 || character > 0x7e {
+				return nil, errors.New("crawler worker token must contain visible ASCII characters only")
+			}
+		}
+	}
 	if config.RequestLimit <= 0 {
 		config.RequestLimit = 5 * time.Second
 	}
-	return &Coordinator{
-		shards:       append([]Shard(nil), config.Shards...),
-		cache:        newQueryCache(config.CacheEntries, config.CacheTTL),
-		requestLimit: config.RequestLimit,
-		flights:      make(map[string]*searchFlight),
-	}, nil
+	service := &Coordinator{
+		shards:        append([]Shard(nil), config.Shards...),
+		cache:         newQueryCache(config.CacheEntries, config.CacheTTL),
+		requestLimit:  config.RequestLimit,
+		flights:       make(map[string]*searchFlight),
+		maxCrawlDepth: config.CrawlMaxDepth,
+		workerToken:   config.WorkerToken,
+	}
+	if service.maxCrawlDepth < 0 || service.maxCrawlDepth > 100 {
+		return nil, errors.New("crawl maximum depth must be between 0 and 100")
+	}
+	if config.CrawlQueuePath != "" {
+		queue, err := crawl.OpenQueue(crawl.QueueConfig{
+			Path: config.CrawlQueuePath, MaxTasks: config.CrawlMaxTasks,
+			MaxAttempts: config.CrawlMaxAttempts, LeaseTime: config.CrawlLeaseTime,
+		})
+		if err != nil {
+			return nil, err
+		}
+		service.queue = queue
+	}
+	return service, nil
 }
 
 func (c *Coordinator) Search(ctx context.Context, query string, page, size int) (SearchResponse, error) {
@@ -75,12 +122,16 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 	if len(query) > 1024 {
 		return SearchResponse{}, errors.New("query exceeds 1024 bytes")
 	}
-	if page < 1 || page > 10000 || size < 1 || size > 100 {
-		return SearchResponse{}, errors.New("page must be 1..10000 and size must be 1..100")
+	if page < 1 || page > maxSearchPage || size < 1 || size > maxSearchSize || page*size > maxSearchResults {
+		return SearchResponse{}, errors.New("page must be 1..1000, size 1..100, and page times size at most 1000")
 	}
 	key := query + "\x00" + strconv.Itoa(page) + "\x00" + strconv.Itoa(size)
-	if response, ok := c.cache.Get(key); ok {
+	started := time.Now()
+	cacheVersion := c.cacheVersion.Load()
+	c.searches.Add(1)
+	if response, ok := c.cache.Get(key, cacheVersion); ok {
 		response.Cache = true
+		response.Took = time.Since(started)
 		return response, nil
 	}
 	c.flightMu.Lock()
@@ -92,6 +143,7 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 				return SearchResponse{}, flight.err
 			}
 			flight.response.Cache = true
+			flight.response.Took = time.Since(started)
 			return flight.response, nil
 		case <-ctx.Done():
 			return SearchResponse{}, ctx.Err()
@@ -101,7 +153,6 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 	c.flights[key] = flight
 	c.flightMu.Unlock()
 
-	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, c.requestLimit)
 	defer cancel()
 	var response SearchResponse
@@ -120,9 +171,10 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 		c.flightMu.Unlock()
 		return SearchResponse{}, err
 	}
-	response.Took = time.Since(start)
-	c.searches.Add(1)
-	c.cache.Set(key, response)
+	response.Took = time.Since(started)
+	if c.cacheVersion.Load() == cacheVersion {
+		c.cache.Set(key, response, cacheVersion)
+	}
 	c.flightMu.Lock()
 	flight.response = response
 	delete(c.flights, key)
@@ -228,13 +280,15 @@ func (c *Coordinator) Upsert(ctx context.Context, input model.Document) error {
 		return fmt.Errorf("%w: %v", ErrShardUnavailable, err)
 	}
 	c.writes.Add(1)
+	c.cacheVersion.Add(1)
 	c.cache.Clear()
 	return nil
 }
 
 func (c *Coordinator) shardFor(id string) int {
-	sum := sha256.Sum256([]byte(id))
-	return int(uint64(sum[0])<<24|uint64(sum[1])<<16|uint64(sum[2])<<8|uint64(sum[3])) % len(c.shards)
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte(id))
+	return int(hash.Sum64() % uint64(len(c.shards)))
 }
 
 type ShardStatus struct {
@@ -256,15 +310,16 @@ func (c *Coordinator) ShardStatuses(ctx context.Context) []ShardStatus {
 }
 
 type AggregateStats struct {
-	ShardCount    int       `json:"shard_count"`
-	HealthyShards int       `json:"healthy_shards"`
-	DocumentCount int       `json:"document_count"`
-	Searches      uint64    `json:"searches"`
-	Writes        uint64    `json:"writes"`
-	CacheHits     uint64    `json:"cache_hits"`
-	CacheMisses   uint64    `json:"cache_misses"`
-	CacheEntries  int       `json:"cache_entries"`
-	Timestamp     time.Time `json:"timestamp"`
+	ShardCount    int              `json:"shard_count"`
+	HealthyShards int              `json:"healthy_shards"`
+	DocumentCount int              `json:"document_count"`
+	Searches      uint64           `json:"searches"`
+	Writes        uint64           `json:"writes"`
+	CacheHits     uint64           `json:"cache_hits"`
+	CacheMisses   uint64           `json:"cache_misses"`
+	CacheEntries  int              `json:"cache_entries"`
+	Timestamp     time.Time        `json:"timestamp"`
+	Crawl         crawl.QueueStats `json:"crawl"`
 }
 
 func (c *Coordinator) Stats(ctx context.Context) (AggregateStats, error) {
@@ -286,8 +341,107 @@ func (c *Coordinator) Stats(ctx context.Context) (AggregateStats, error) {
 		ShardCount: len(c.shards), HealthyShards: healthy, DocumentCount: documents,
 		Searches: c.searches.Load(), Writes: c.writes.Load(),
 		CacheHits: hits, CacheMisses: misses, CacheEntries: entries,
-		Timestamp: time.Now().UTC(),
+		Timestamp: time.Now().UTC(), Crawl: c.CrawlStats(),
 	}, nil
+}
+
+func (c *Coordinator) EnqueueURLs(urls []string, depth int) (int, error) {
+	if c.queue == nil || c.workerToken == "" {
+		return 0, ErrCrawlDisabled
+	}
+	if depth > c.maxCrawlDepth {
+		return 0, errors.New("crawl depth exceeds configured maximum")
+	}
+	return c.queue.Enqueue(urls, depth)
+}
+
+func (c *Coordinator) ClaimCrawlTask(now time.Time) (*crawl.Task, error) {
+	if c.queue == nil || c.workerToken == "" {
+		return nil, ErrCrawlDisabled
+	}
+	return c.queue.Claim(now)
+}
+
+type CrawlReport struct {
+	URL         string
+	DocumentURL string
+	LeaseToken  string
+	Title       string
+	Content     string
+	Links       []string
+	Error       string
+	Permanent   bool
+}
+
+func (c *Coordinator) CompleteCrawlTask(ctx context.Context, report CrawlReport, now time.Time) error {
+	if c.queue == nil || c.workerToken == "" {
+		return ErrCrawlDisabled
+	}
+	if report.Error != "" {
+		if len(report.Error) > 1024 {
+			report.Error = report.Error[:1024]
+		}
+		return c.queue.Fail(report.URL, report.LeaseToken, report.Error, report.Permanent, now)
+	}
+	if len(report.Links) > 1000 {
+		return errors.New("crawler report may contain at most 1000 links")
+	}
+	for _, link := range report.Links {
+		if _, err := model.CanonicalizeURL(link); err != nil {
+			return fmt.Errorf("invalid discovered link: %w", err)
+		}
+	}
+	documentURL := report.DocumentURL
+	if documentURL == "" {
+		documentURL = report.URL
+	}
+	doc, err := model.NormalizeDocument(model.Document{
+		URL: documentURL, Title: report.Title, Content: report.Content,
+	})
+	if err != nil {
+		return err
+	}
+	task, err := c.currentCrawlTask(report.URL)
+	if err != nil {
+		return err
+	}
+	if task.Status != "leased" || task.LeaseToken != report.LeaseToken {
+		return crawl.ErrInvalidLease
+	}
+	if err := c.Upsert(ctx, doc); err != nil {
+		return err
+	}
+	links := report.Links
+	nextDepth := task.Depth + 1
+	if nextDepth > c.maxCrawlDepth {
+		links = nil
+	}
+	return c.queue.CompleteAndEnqueue(report.URL, report.LeaseToken, links, nextDepth, now)
+}
+
+func (c *Coordinator) currentCrawlTask(rawURL string) (*crawl.Task, error) {
+	return c.queue.Lookup(rawURL)
+}
+
+func (c *Coordinator) CrawlStats() crawl.QueueStats {
+	if c.queue == nil {
+		return crawl.QueueStats{}
+	}
+	return c.queue.Stats()
+}
+
+func (c *Coordinator) AuthorizeWorker(token string) bool {
+	if c.workerToken == "" || token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.workerToken), []byte(token)) == 1
+}
+
+func (c *Coordinator) Close() error {
+	if c.queue == nil {
+		return nil
+	}
+	return c.queue.Close()
 }
 
 func (c *Coordinator) Health(ctx context.Context) (int, []ShardStatus) {

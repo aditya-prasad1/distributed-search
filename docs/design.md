@@ -121,17 +121,23 @@ of the system that change would affect.
 
 ### Decision: keep runtime dependencies small
 
-HTTP, JSON, logging, hashing, files, and synchronization use Go's standard
-library. HTML parsing uses `golang.org/x/net/html`, a focused parser that
-handles real-world malformed HTML much more safely than a collection of regular
-expressions.
+HTTP, JSON, logging, hashing, files, synchronization, HTML entity decoding,
+and the crawler's bounded HTML tag scanner use Go's standard library. The
+scanner recognizes tags with quoted attributes, comments, raw-text elements,
+and common visible text/link extraction needs without requiring a second
+runtime or network-fetched package.
 
-**Why not BeautifulSoup?** It is a good fit in a Python implementation, but it
-would require a second language runtime and a separate crawler implementation.
+**Why not BeautifulSoup or a full HTML5 parser?** They handle a broader set of
+malformed pages and entity/encoding corner cases. The standard-library scanner
+is intentionally narrower; it is easier to audit and runs without an external
+module download. If corpus tests show it misses real page structures, replacing
+it with a dedicated HTML5 parser is preferable to continually extending the
+scanner.
 
-**Why not parse HTML with regular expressions?** HTML is not a regular
-language in practice: tags can be nested, malformed, quoted in different ways,
-and contain script/style content. A parser is worth the small dependency.
+**Why not parse HTML with regular expressions?** Tag boundaries can occur
+inside quoted attributes, comments can contain angle brackets, and script
+content can look like markup. A small stateful scanner can handle these cases
+without pretending to be a complete standards-compliant parser.
 
 ## 4. Search data and indexing
 
@@ -220,6 +226,14 @@ Each statistics response includes an index generation. If a shard changes
 between the statistics and search requests, the search request can be rejected
 as stale and the coordinator can retry the query. This avoids silently
 combining statistics from one index version with results from another.
+
+There is no transaction spanning all shards. Each shard's statistics are
+internally consistent at the instant that shard handles its request, but a
+write can happen on a different shard while the coordinator is collecting the
+rest. The search path is therefore a consistent per-shard read with retry on
+detected local changes, not a globally atomic snapshot. A global snapshot
+protocol would require coordinating writes or keeping multiple index versions,
+which is a much larger consistency guarantee than this first backend needs.
 
 **Why not one search request per shard?** A single request is simpler, but
 would require local BM25 scores that are not comparable. A two-stage request
@@ -323,8 +337,10 @@ the count of all matching documents on that shard before the result limit is
 applied. The coordinator can sum this value across shards while still merging
 only the top candidates needed for the requested page.
 
-Search uses bounded `page` and `size` values. Inputs are validated and malformed
-requests receive explicit 4xx responses. Service failures receive 5xx responses
+Search uses bounded `page` and `size` values: page is 1-1000, size is 1-100,
+and no request can ask the cluster to merge more than 1000 results. This keeps
+one API request from making every shard serialize an unbounded page of
+documents. Inputs are validated and malformed requests receive explicit 4xx responses. Service failures receive 5xx responses
 with a useful error body, but internal stack traces and credentials are not
 returned to API clients.
 
@@ -338,6 +354,12 @@ the normalized query and pagination parameters. Entries have a time-to-live and
 the cache has a hard capacity with least-recently-used eviction. A successful
 document write invalidates cached search results.
 
+Concurrent identical misses are coalesced inside one coordinator process:
+only one request performs the shard fan-out while the other callers wait for
+its result. Cache entries also carry an index-version counter. The coordinator
+checks this counter before filling the cache, so a write racing with a search
+cannot make that search's old result look current on the next request.
+
 **Why an in-memory cache?** It is enough to demonstrate the repeated-query
 optimization without requiring Redis or Docker. Cache misses remain correct;
 the cache is never the source of truth.
@@ -349,7 +371,8 @@ the in-process cache or multiple coordinators are insufficient.
 
 Cache loss on restart is expected. The cache is bounded so arbitrary query
 traffic cannot grow process memory forever. Cache hits, misses, evictions, and
-invalidations should be visible in stats.
+invalidations should be visible in stats. A cache entry's reported duration is
+the current request duration, not a replay of the original request's latency.
 
 ## 8. Crawling and ingestion
 
@@ -376,9 +399,11 @@ queue throughput or independent broker availability becomes a requirement.
 
 Crawler requests have a configurable user agent, request timeout, response-size
 limit, allowed schemes, per-host delay, and crawl-depth/page limits. The
-crawler reads `robots.txt` before fetching pages and follows only allowed
-links. It extracts title, visible text, and normalized HTTP(S) links using an
-HTML parser.
+crawler reads `robots.txt` before fetching pages (refreshing its local copy
+after a configurable TTL) and follows only allowed links. It extracts title,
+visible text, and normalized HTTP(S) links using a bounded standard-library
+HTML scanner. The scanner handles quoted attributes, comments, raw-text
+elements, and entities, but is not a full HTML5 tree builder.
 
 Because the crawl API accepts URLs, the worker must treat them as untrusted.
 It rejects non-HTTP(S) URLs and loopback, private, link-local, and other
@@ -403,7 +428,9 @@ allow its lease to expire.
 
 The crawler does not execute JavaScript. Pages whose content is rendered only
 in a browser are outside this crawler's first scope; adding a headless browser
-would significantly increase resource use and security exposure.
+would significantly increase resource use and security exposure. Queue events
+are durable append-only JSONL records; the log and in-memory task history need
+compaction or archival as a long-running crawl grows.
 
 ## 9. Observability and operations
 
@@ -486,6 +513,8 @@ Revisit the design when one of these becomes true:
 
 - **Index rebuilds take too long or JSONL logs grow too large:** add snapshots,
   compaction, or a real storage/index engine.
+- **Crawl queue event history grows without bound:** add safe log compaction,
+  archival, and a retention policy for completed tasks.
 - **Shard membership changes often:** use consistent hashing and a rebalancing
   protocol; static modulo hashing is not enough.
 - **Coordinator availability matters:** replicate coordinator state and choose

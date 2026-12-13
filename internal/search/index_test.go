@@ -1,6 +1,7 @@
 package search
 
 import (
+	"strings"
 	"testing"
 
 	"distributed-search/internal/model"
@@ -73,5 +74,17 @@ func TestMergeQueryStatsBuildsCorpusWideBM25Statistics(t *testing.T) {
 	}
 	if global.DocumentFrequency["alpha"] != 3 || global.DocumentFrequency["beta"] != 1 {
 		t.Fatalf("unexpected global document frequencies: %+v", global.DocumentFrequency)
+	}
+}
+
+func TestSearchReturnsBoundedUnicodeSafeContentSnippet(t *testing.T) {
+	index := NewIndex()
+	content := strings.Repeat("界", 400)
+	index.Upsert(model.Document{ID: "doc", Title: "term", Content: content})
+	stats := index.QueryStats("term")
+	global := MergeQueryStats([]QueryStats{stats}, "term")
+	hits, _ := index.Search("term", global, 1)
+	if got := []rune(hits[0].Document.Content); len(got) != 323 || string(got[len(got)-3:]) != "..." {
+		t.Fatalf("snippet rune count = %d, suffix=%q", len(got), string(got[len(got)-3:]))
 	}
 }

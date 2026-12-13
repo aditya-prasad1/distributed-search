@@ -21,6 +21,10 @@ func main() {
 	cacheEntries := flag.Int("cache-entries", 1000, "maximum cached search responses")
 	cacheTTL := flag.Duration("cache-ttl", time.Minute, "search cache entry lifetime")
 	requestTimeout := flag.Duration("request-timeout", 5*time.Second, "maximum time for shard requests")
+	crawlQueue := flag.String("crawl-queue", "data/crawl-queue.jsonl", "durable crawler queue path")
+	crawlMaxDepth := flag.Int("crawl-max-depth", 2, "maximum discovered-link depth")
+	crawlMaxTasks := flag.Int("crawl-max-tasks", 100000, "maximum outstanding crawler tasks")
+	workerToken := flag.String("worker-token", os.Getenv("CRAWL_WORKER_TOKEN"), "shared secret for crawler workers (prefer CRAWL_WORKER_TOKEN)")
 	flag.Parse()
 
 	shards := make([]coordinator.Shard, 0)
@@ -38,11 +42,18 @@ func main() {
 	service, err := coordinator.New(coordinator.Config{
 		Shards: shards, CacheEntries: *cacheEntries,
 		CacheTTL: *cacheTTL, RequestLimit: *requestTimeout,
+		CrawlQueuePath: *crawlQueue, CrawlMaxDepth: *crawlMaxDepth,
+		CrawlMaxTasks: *crawlMaxTasks, WorkerToken: strings.TrimSpace(*workerToken),
 	})
 	if err != nil {
 		slog.Error("configure coordinator", "error", err)
 		os.Exit(2)
 	}
+	defer func() {
+		if err := service.Close(); err != nil {
+			slog.Error("close coordinator state", "error", err)
+		}
+	}()
 
 	server := &http.Server{
 		Addr:              *listen,

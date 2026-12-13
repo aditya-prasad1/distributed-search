@@ -173,7 +173,9 @@ func (i *Index) Search(query string, stats GlobalStats, limit int) ([]Hit, int) 
 
 	hits := make([]Hit, 0, len(scores))
 	for id, score := range scores {
-		hits = append(hits, Hit{Document: i.documents[id], Score: score})
+		document := i.documents[id]
+		document.Content = makeSnippet(document.Content, 320)
+		hits = append(hits, Hit{Document: document, Score: score})
 	}
 	totalHits := len(hits)
 	sort.Slice(hits, func(a, b int) bool {
@@ -186,6 +188,14 @@ func (i *Index) Search(query string, stats GlobalStats, limit int) ([]Hit, int) 
 		hits = hits[:limit]
 	}
 	return hits, totalHits
+}
+
+func makeSnippet(content string, maxRunes int) string {
+	runes := []rune(content)
+	if len(runes) <= maxRunes {
+		return content
+	}
+	return string(runes[:maxRunes]) + "..."
 }
 
 func (i *Index) Stats() QueryStats {

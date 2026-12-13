@@ -10,6 +10,7 @@ type cacheEntry struct {
 	key       string
 	value     SearchResponse
 	expiresAt time.Time
+	version   uint64
 }
 
 type queryCache struct {
@@ -37,7 +38,7 @@ func newQueryCache(capacity int, ttl time.Duration) *queryCache {
 	}
 }
 
-func (c *queryCache) Get(key string) (SearchResponse, bool) {
+func (c *queryCache) Get(key string, version uint64) (SearchResponse, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	element := c.entries[key]
@@ -46,7 +47,7 @@ func (c *queryCache) Get(key string) (SearchResponse, bool) {
 		return SearchResponse{}, false
 	}
 	entry := element.Value.(*cacheEntry)
-	if time.Now().After(entry.expiresAt) {
+	if time.Now().After(entry.expiresAt) || entry.version != version {
 		delete(c.entries, key)
 		c.order.Remove(element)
 		c.misses++
@@ -57,17 +58,20 @@ func (c *queryCache) Get(key string) (SearchResponse, bool) {
 	return entry.value, true
 }
 
-func (c *queryCache) Set(key string, value SearchResponse) {
+func (c *queryCache) Set(key string, value SearchResponse, version uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if element := c.entries[key]; element != nil {
 		entry := element.Value.(*cacheEntry)
 		entry.value = value
 		entry.expiresAt = time.Now().Add(c.ttl)
+		entry.version = version
 		c.order.MoveToFront(element)
 		return
 	}
-	element := c.order.PushFront(&cacheEntry{key: key, value: value, expiresAt: time.Now().Add(c.ttl)})
+	element := c.order.PushFront(&cacheEntry{
+		key: key, value: value, expiresAt: time.Now().Add(c.ttl), version: version,
+	})
 	c.entries[key] = element
 	if c.order.Len() > c.capacity {
 		oldest := c.order.Back()
