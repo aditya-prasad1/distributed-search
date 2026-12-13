@@ -1,9 +1,4 @@
-# Distributed Search
-
-A backend-only distributed search engine written in Go. It is an educational,
-locally runnable system inspired by the search and distribution ideas in
-[Pandiaraj-1/Distributed-Search-Engine](https://github.com/Pandiaraj-1/Distributed-Search-Engine)
-and [Devanshusharma2005/distributed-search](https://github.com/Devanshusharma2005/distributed-search).
+# Distributed Search.
 
 It currently includes:
 
@@ -20,9 +15,10 @@ It currently includes:
   crawl task submission.
 
 The design and its alternatives are explained in detail in
-[docs/design.md](docs/design.md). A frontend, Docker implementation, external
-database, message broker, vector search, and cloud deployment are intentionally
-not included yet.
+[docs/design.md](docs/design.md). 
+
+Future Implementation : A frontend, Docker implementation, external
+database, message broker, vector search, and cloud deployment.
 
 ## Requirements
 
@@ -191,5 +187,8 @@ go test -race ./...
 go vet ./...
 ```
 
-Tests use local HTTP test servers and temporary files. They do not crawl
-third-party websites or require Docker.
+
+A backend-only distributed search engine written in Go. It is an educational,
+locally runnable system inspired by the search and distribution ideas in
+[Pandiaraj-1/Distributed-Search-Engine](https://github.com/Pandiaraj-1/Distributed-Search-Engine)
+and [Devanshusharma2005/distributed-search](https://github.com/Devanshusharma2005/distributed-search)
