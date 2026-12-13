@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -15,13 +16,16 @@ import (
 	"time"
 
 	"distributed-search/internal/crawl"
+	"distributed-search/internal/embedding"
 	"distributed-search/internal/model"
 	"distributed-search/internal/search"
 )
 
 var (
-	ErrShardUnavailable = errors.New("one or more shards are unavailable")
-	ErrCrawlDisabled    = errors.New("crawler API is not enabled")
+	ErrShardUnavailable     = errors.New("one or more shards are unavailable")
+	ErrCrawlDisabled        = errors.New("crawler API is not enabled")
+	ErrSemanticDisabled     = errors.New("semantic text search is not configured; configure Ollama or submit an explicit vector")
+	ErrEmbeddingUnavailable = errors.New("embedding service is unavailable")
 )
 
 const (
@@ -41,6 +45,7 @@ type Config struct {
 	CrawlLeaseTime   time.Duration
 	CrawlMaxDepth    int
 	WorkerToken      string
+	Embedder         embedding.Embedder
 }
 
 type Coordinator struct {
@@ -50,6 +55,7 @@ type Coordinator struct {
 	queue              *crawl.Queue
 	maxCrawlDepth      int
 	workerToken        string
+	embedder           embedding.Embedder
 	searches           atomic.Uint64
 	writes             atomic.Uint64
 	cacheVersion       atomic.Uint64
@@ -72,6 +78,25 @@ type SearchResponse struct {
 	Results   []search.Hit  `json:"results"`
 	Took      time.Duration `json:"took"`
 	Cache     bool          `json:"cache"`
+}
+
+type HybridHit struct {
+	Document      model.Document `json:"document"`
+	KeywordScore  float64        `json:"keyword_score"`
+	SemanticScore float64        `json:"semantic_score"`
+	HybridScore   float64        `json:"hybrid_score"`
+}
+
+type HybridResponse struct {
+	Query               string        `json:"query"`
+	Page                int           `json:"page"`
+	Size                int           `json:"size"`
+	CandidateCount      int           `json:"candidate_count"`
+	KeywordTotalHits    int           `json:"keyword_total_hits"`
+	VectorDocumentCount int           `json:"vector_document_count"`
+	KeywordWeight       float64       `json:"keyword_weight"`
+	Results             []HybridHit   `json:"results"`
+	Took                time.Duration `json:"took"`
 }
 
 func New(config Config) (*Coordinator, error) {
@@ -98,6 +123,7 @@ func New(config Config) (*Coordinator, error) {
 		flights:       make(map[string]*searchFlight),
 		maxCrawlDepth: config.CrawlMaxDepth,
 		workerToken:   config.WorkerToken,
+		embedder:      config.Embedder,
 	}
 	if service.maxCrawlDepth < 0 || service.maxCrawlDepth > 100 {
 		return nil, errors.New("crawl maximum depth must be between 0 and 100")
@@ -117,14 +143,8 @@ func New(config Config) (*Coordinator, error) {
 
 func (c *Coordinator) Search(ctx context.Context, query string, page, size int) (SearchResponse, error) {
 	query = search.NormalizeQuery(query)
-	if query == "" {
-		return SearchResponse{}, errors.New("query must contain at least one searchable term")
-	}
-	if len(query) > 1024 {
-		return SearchResponse{}, errors.New("query exceeds 1024 bytes")
-	}
-	if page < 1 || page > maxSearchPage || size < 1 || size > maxSearchSize || page*size > maxSearchResults {
-		return SearchResponse{}, errors.New("page must be 1..1000, size 1..100, and page times size at most 1000")
+	if err := validateSearchWindow(query, page, size); err != nil {
+		return SearchResponse{}, err
 	}
 	key := query + "\x00" + strconv.Itoa(page) + "\x00" + strconv.Itoa(size)
 	started := time.Now()
@@ -156,14 +176,7 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 
 	ctx, cancel := context.WithTimeout(ctx, c.requestLimit)
 	defer cancel()
-	var response SearchResponse
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		response, err = c.searchOnce(ctx, query, page, size)
-		if !errors.Is(err, ErrStaleShard) {
-			break
-		}
-	}
+	hits, total, err := c.searchCandidates(ctx, query, page*size)
 	if err != nil {
 		c.flightMu.Lock()
 		flight.err = err
@@ -171,6 +184,11 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 		close(flight.done)
 		c.flightMu.Unlock()
 		return SearchResponse{}, err
+	}
+	start, end := searchWindow(page, size, len(hits))
+	response := SearchResponse{
+		Query: query, TotalHits: total, Page: page, Size: size,
+		Results: append([]search.Hit{}, hits[start:end]...),
 	}
 	response.Took = time.Since(started)
 	if c.cacheVersion.Load() == cacheVersion {
@@ -186,24 +204,63 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 
 var ErrStaleShard = errors.New("a shard index changed during search")
 
-func (c *Coordinator) searchOnce(ctx context.Context, query string, page, size int) (SearchResponse, error) {
+func validateSearchWindow(query string, page, size int) error {
+	if strings.TrimSpace(query) == "" {
+		return errors.New("query must contain at least one searchable term")
+	}
+	if len(query) > 1024 {
+		return errors.New("query exceeds 1024 bytes")
+	}
+	if page < 1 || page > maxSearchPage || size < 1 || size > maxSearchSize || page*size > maxSearchResults {
+		return errors.New("page must be 1..1000, size 1..100, and page times size at most 1000")
+	}
+	return nil
+}
+
+func searchWindow(page, size, available int) (int, int) {
+	start := (page - 1) * size
+	if start > available {
+		start = available
+	}
+	end := start + size
+	if end > available {
+		end = available
+	}
+	return start, end
+}
+
+func (c *Coordinator) searchCandidates(ctx context.Context, query string, limit int) ([]search.Hit, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.requestLimit)
+	defer cancel()
+	var hits []search.Hit
+	var total int
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		hits, total, err = c.searchOnce(ctx, query, limit)
+		if !errors.Is(err, ErrStaleShard) {
+			break
+		}
+	}
+	return hits, total, err
+}
+
+func (c *Coordinator) searchOnce(ctx context.Context, query string, limit int) ([]search.Hit, int, error) {
 	stats, err := parallelMap(c.shards, func(shard Shard) (search.QueryStats, error) {
 		return shard.QueryStats(ctx, query)
 	})
 	if err != nil {
-		return SearchResponse{}, fmt.Errorf("%w: %v", ErrShardUnavailable, err)
+		return nil, 0, fmt.Errorf("%w: %v", ErrShardUnavailable, err)
 	}
 	global := search.MergeQueryStats(stats, query)
-	limit := page * size
 	responses, err := parallelMapIndexed(c.shards, func(index int, shard Shard) (shardSearchResponse, error) {
 		return shard.Search(ctx, query, global, stats[index].Generation, limit)
 	})
 	if err != nil {
 		var httpErr *HTTPError
 		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
-			return SearchResponse{}, fmt.Errorf("%w: %v", ErrStaleShard, err)
+			return nil, 0, fmt.Errorf("%w: %v", ErrStaleShard, err)
 		}
-		return SearchResponse{}, fmt.Errorf("%w: %v", ErrShardUnavailable, err)
+		return nil, 0, fmt.Errorf("%w: %v", ErrShardUnavailable, err)
 	}
 
 	allHits := make([]search.Hit, 0)
@@ -218,17 +275,222 @@ func (c *Coordinator) searchOnce(ctx context.Context, query string, page, size i
 		}
 		return allHits[a].Score > allHits[b].Score
 	})
-	offset := (page - 1) * size
-	if offset > len(allHits) {
-		offset = len(allHits)
+	return allHits, totalHits, nil
+}
+
+func (c *Coordinator) SemanticSearch(ctx context.Context, query string, page, size int) (SearchResponse, error) {
+	query = strings.TrimSpace(query)
+	if err := validateSearchWindow(query, page, size); err != nil {
+		return SearchResponse{}, err
 	}
-	end := offset + size
-	if end > len(allHits) {
-		end = len(allHits)
+	if c.embedder == nil {
+		return SearchResponse{}, ErrSemanticDisabled
 	}
+	key := "semantic\x00" + query + "\x00" + strconv.Itoa(page) + "\x00" + strconv.Itoa(size)
+	cacheVersion := c.cacheVersion.Load()
+	if response, ok := c.cache.Get(key, cacheVersion); ok {
+		response.Cache = true
+		return response, nil
+	}
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, c.requestLimit)
+	defer cancel()
+	vector, err := c.embedder.Embed(ctx, query)
+	if err != nil {
+		return SearchResponse{}, fmt.Errorf("%w: %v", ErrEmbeddingUnavailable, err)
+	}
+	hits, total, err := c.vectorCandidates(ctx, vector, page*size)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	start, end := searchWindow(page, size, len(hits))
+	response := SearchResponse{
+		Query: query, TotalHits: total, Page: page, Size: size,
+		Results: append([]search.Hit{}, hits[start:end]...),
+		Took:    time.Since(started),
+	}
+	if c.cacheVersion.Load() == cacheVersion {
+		c.cache.Set(key, response, cacheVersion)
+	}
+	return response, nil
+}
+
+func (c *Coordinator) VectorSearch(ctx context.Context, vector []float32, page, size int) (SearchResponse, error) {
+	if err := validateSearchWindow("vector", page, size); err != nil {
+		return SearchResponse{}, err
+	}
+	if err := model.ValidateEmbedding(vector); err != nil {
+		return SearchResponse{}, err
+	}
+	started := time.Now()
+	hits, total, err := c.vectorCandidates(ctx, vector, page*size)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	start, end := searchWindow(page, size, len(hits))
 	return SearchResponse{
-		Query: query, TotalHits: totalHits, Page: page, Size: size,
-		Results: append([]search.Hit{}, allHits[offset:end]...),
+		Query: "vector", TotalHits: total, Page: page, Size: size,
+		Results: append([]search.Hit{}, hits[start:end]...),
+		Took:    time.Since(started),
+	}, nil
+}
+
+func (c *Coordinator) vectorCandidates(ctx context.Context, vector []float32, limit int) ([]search.Hit, int, error) {
+	if err := model.ValidateEmbedding(vector); err != nil {
+		return nil, 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.requestLimit)
+	defer cancel()
+	var hits []search.Hit
+	var total int
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		hits, total, err = c.vectorSearchOnce(ctx, vector, limit)
+		if !errors.Is(err, ErrStaleShard) {
+			break
+		}
+	}
+	return hits, total, err
+}
+
+func (c *Coordinator) vectorSearchOnce(ctx context.Context, vector []float32, limit int) ([]search.Hit, int, error) {
+	stats, err := parallelMap(c.shards, func(shard Shard) (search.VectorStats, error) {
+		return shard.VectorStats(ctx)
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %v", ErrShardUnavailable, err)
+	}
+	vectorDocuments := 0
+	for _, stat := range stats {
+		if stat.Dimensions < 0 {
+			return nil, 0, errors.New("a shard contains inconsistent embedding dimensions")
+		}
+		if stat.DocumentCount == 0 {
+			continue
+		}
+		if stat.Dimensions != len(vector) {
+			return nil, 0, fmt.Errorf("query vector has %d dimensions, shard has %d", len(vector), stat.Dimensions)
+		}
+		vectorDocuments += stat.DocumentCount
+	}
+	responses, err := parallelMapIndexed(c.shards, func(index int, shard Shard) (shardSearchResponse, error) {
+		return shard.SemanticSearch(ctx, vector, stats[index].Generation, limit)
+	})
+	if err != nil {
+		var httpErr *HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
+			return nil, 0, fmt.Errorf("%w: %v", ErrStaleShard, err)
+		}
+		return nil, 0, fmt.Errorf("%w: %v", ErrShardUnavailable, err)
+	}
+	allHits := make([]search.Hit, 0)
+	totalHits := 0
+	for _, response := range responses {
+		allHits = append(allHits, response.Hits...)
+		totalHits += response.TotalHits
+	}
+	if totalHits != vectorDocuments {
+		return nil, 0, fmt.Errorf("%w: vector document counts changed during search", ErrStaleShard)
+	}
+	sort.Slice(allHits, func(a, b int) bool {
+		if allHits[a].Score == allHits[b].Score {
+			return allHits[a].Document.ID < allHits[b].Document.ID
+		}
+		return allHits[a].Score > allHits[b].Score
+	})
+	return allHits, totalHits, nil
+}
+
+func (c *Coordinator) HybridSearch(ctx context.Context, query string, page, size int, keywordWeight float64) (HybridResponse, error) {
+	query = strings.TrimSpace(query)
+	keywordQuery := search.NormalizeQuery(query)
+	if err := validateSearchWindow(keywordQuery, page, size); err != nil {
+		return HybridResponse{}, err
+	}
+	if c.embedder == nil {
+		return HybridResponse{}, ErrSemanticDisabled
+	}
+	if math.IsNaN(keywordWeight) || math.IsInf(keywordWeight, 0) || keywordWeight < 0 || keywordWeight > 1 {
+		return HybridResponse{}, errors.New("keyword weight must be between 0 and 1")
+	}
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, c.requestLimit)
+	defer cancel()
+	vector, err := c.embedder.Embed(ctx, query)
+	if err != nil {
+		return HybridResponse{}, fmt.Errorf("%w: %v", ErrEmbeddingUnavailable, err)
+	}
+
+	type candidateResult struct {
+		keywordHits  []search.Hit
+		keywordTotal int
+		vectorHits   []search.Hit
+		vectorTotal  int
+		err          error
+	}
+	keywordResults := make(chan candidateResult, 1)
+	go func() {
+		hits, total, err := c.searchCandidates(ctx, keywordQuery, page*size)
+		keywordResults <- candidateResult{keywordHits: hits, keywordTotal: total, err: err}
+	}()
+	vectorResults := make(chan candidateResult, 1)
+	go func() {
+		hits, total, err := c.vectorCandidates(ctx, vector, page*size)
+		vectorResults <- candidateResult{vectorHits: hits, vectorTotal: total, err: err}
+	}()
+	keywordResult, vectorResult := <-keywordResults, <-vectorResults
+	if keywordResult.err != nil {
+		return HybridResponse{}, keywordResult.err
+	}
+	if vectorResult.err != nil {
+		return HybridResponse{}, vectorResult.err
+	}
+
+	type fusedResult struct {
+		hit          HybridHit
+		keywordRank  int
+		semanticRank int
+	}
+	byID := make(map[string]*fusedResult, len(keywordResult.keywordHits)+len(vectorResult.vectorHits))
+	for rank, hit := range keywordResult.keywordHits {
+		result := &fusedResult{
+			hit:         HybridHit{Document: hit.Document, KeywordScore: hit.Score},
+			keywordRank: rank + 1,
+		}
+		byID[hit.Document.ID] = result
+	}
+	for rank, hit := range vectorResult.vectorHits {
+		result := byID[hit.Document.ID]
+		if result == nil {
+			result = &fusedResult{hit: HybridHit{Document: hit.Document}}
+			byID[hit.Document.ID] = result
+		}
+		result.hit.SemanticScore = hit.Score
+		result.semanticRank = rank + 1
+	}
+	fused := make([]HybridHit, 0, len(byID))
+	for _, result := range byID {
+		if result.keywordRank > 0 {
+			result.hit.HybridScore += keywordWeight / float64(60+result.keywordRank)
+		}
+		if result.semanticRank > 0 {
+			result.hit.HybridScore += (1 - keywordWeight) / float64(60+result.semanticRank)
+		}
+		fused = append(fused, result.hit)
+	}
+	sort.Slice(fused, func(a, b int) bool {
+		if fused[a].HybridScore == fused[b].HybridScore {
+			return fused[a].Document.ID < fused[b].Document.ID
+		}
+		return fused[a].HybridScore > fused[b].HybridScore
+	})
+	start, end := searchWindow(page, size, len(fused))
+	return HybridResponse{
+		Query: query, Page: page, Size: size,
+		CandidateCount: len(fused), KeywordTotalHits: keywordResult.keywordTotal,
+		VectorDocumentCount: vectorResult.vectorTotal, KeywordWeight: keywordWeight,
+		Results: append([]HybridHit{}, fused[start:end]...),
+		Took:    time.Since(started),
 	}, nil
 }
 
@@ -273,6 +535,22 @@ func (c *Coordinator) Upsert(ctx context.Context, input model.Document) error {
 	doc, err := model.NormalizeDocument(input)
 	if err != nil {
 		return err
+	}
+	if len(doc.Embedding) == 0 && c.embedder != nil {
+		text := strings.TrimSpace(strings.Join([]string{doc.Title, doc.Content}, "\n"))
+		if text == "" {
+			return errors.New("document needs title or content to generate an embedding")
+		}
+		ctx, cancel := context.WithTimeout(ctx, c.requestLimit)
+		doc.Embedding, err = c.embedder.Embed(ctx, text)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("%w: embed document: %v", ErrEmbeddingUnavailable, err)
+		}
+		doc, err = model.NormalizeDocument(doc)
+		if err != nil {
+			return err
+		}
 	}
 	shardIndex := c.shardFor(doc.ID)
 	ctx, cancel := context.WithTimeout(ctx, c.requestLimit)

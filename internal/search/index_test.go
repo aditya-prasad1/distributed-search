@@ -88,3 +88,30 @@ func TestSearchReturnsBoundedUnicodeSafeContentSnippet(t *testing.T) {
 		t.Fatalf("snippet rune count = %d, suffix=%q", len(got), string(got[len(got)-3:]))
 	}
 }
+
+func TestSemanticSearchRanksByCosineAndHidesStoredVectors(t *testing.T) {
+	index := NewIndex()
+	index.Upsert(model.Document{ID: "match", Title: "Related concept", Content: strings.Repeat("x", 400), Embedding: []float32{0.9, 0.1}})
+	index.Upsert(model.Document{ID: "other", Title: "Unrelated", Embedding: []float32{0.1, 0.9}})
+	hits, total, err := index.SemanticSearch([]float32{1, 0}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(hits) != 1 || hits[0].Document.ID != "match" || hits[0].Score < 0.99 {
+		t.Fatalf("semantic ranking returned hits=%+v total=%d", hits, total)
+	}
+	if len(hits[0].Document.Embedding) != 0 || len([]rune(hits[0].Document.Content)) > 323 {
+		t.Fatalf("search result leaked vector or unbounded content: %+v", hits[0].Document)
+	}
+}
+
+func TestSemanticSearchRejectsInvalidAndIncompatibleVectors(t *testing.T) {
+	index := NewIndex()
+	index.Upsert(model.Document{ID: "doc", Title: "vector", Embedding: []float32{1, 0}})
+	if _, _, err := index.SemanticSearch([]float32{1, 0, 0}, 1); err == nil {
+		t.Fatal("SemanticSearch accepted the wrong vector dimension")
+	}
+	if _, _, err := index.SemanticSearch([]float32{0, 0}, 1); err == nil {
+		t.Fatal("SemanticSearch accepted a zero vector")
+	}
+}

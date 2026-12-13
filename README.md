@@ -18,15 +18,19 @@ It currently includes:
   limits, redirect checks, and private-network/SSRF protections.
 - JSON APIs for search, ingestion, health, shard status, statistics, and
   crawl task submission.
+- Optional semantic search using locally hosted Ollama embeddings, cosine
+  vector retrieval, and hybrid keyword/semantic ranking.
 
 The design and its alternatives are explained in detail in
 [docs/design.md](docs/design.md). A frontend, Docker implementation, external
-database, message broker, vector search, and cloud deployment are intentionally
-not included yet.
+database, message broker, and cloud deployment are intentionally not included
+yet.
 
 ## Requirements
 
 - Go 1.24 or newer.
+- Optional semantic search: [Ollama](https://ollama.com/) and an embedding
+  model such as `all-minilm`.
 - For crawling: network access to the public websites you are authorized to
   crawl. No external service is needed to run search and indexing.
 
@@ -67,6 +71,60 @@ go run ./cmd/coordinator -listen 127.0.0.1:8080 -shards http://127.0.0.1:8081,ht
 The coordinator writes crawl queue events to `data\crawl-queue.jsonl` by
 default. Pass `-crawl-queue ""` to disable the queue, or set `-crawl-max-depth`
 and `-crawl-max-tasks` to change the crawl bounds.
+
+### Optional: enable semantic and hybrid search
+
+Install and start Ollama, then pull the configured embedding model:
+
+```powershell
+ollama pull all-minilm
+```
+
+Start the coordinator with Ollama enabled (use these options in place of the
+coordinator command above):
+
+```powershell
+go run ./cmd/coordinator -listen 127.0.0.1:8080 `
+  -shards http://127.0.0.1:8081,http://127.0.0.1:8082 `
+  -ollama-url http://127.0.0.1:11434 `
+  -embedding-model all-minilm
+```
+
+With an embedder configured, the coordinator generates and stores an embedding
+when a document is ingested without one. It embeds each semantic or hybrid
+query as well. This adds an Ollama call to ingestion and semantic queries;
+ordinary `/search` remains keyword-only. Without Ollama configured, keyword
+search and caller-supplied vector search continue to work.
+
+Semantic search embeds a text query:
+
+```powershell
+curl.exe "http://127.0.0.1:8080/semantic?q=meaning%20based%20search&page=1&size=10"
+```
+
+Hybrid search combines keyword and vector result rankings:
+
+```powershell
+curl.exe "http://127.0.0.1:8080/hybrid?q=meaning%20based%20search&alpha=0.7"
+```
+
+`alpha` is the keyword share (0 to 1); the default is 0.7. Set it to `1` for
+keyword-only fusion or `0` for vector-only fusion. Reciprocal-rank fusion
+combines the ranked lists without comparing BM25 and cosine scores as if they
+shared a scale.
+
+Clients that already have embeddings can bypass Ollama and send a vector:
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8080/vector-search `
+  -H "Content-Type: application/json" `
+  -d '{"vector":[0.12,0.34,0.56],"page":1,"size":10}'
+```
+
+Embeddings must have 1-2048 finite, non-zero values. All embedded documents in
+a shard, and across the cluster for a query, must use the same dimension. Do
+not mix models or model versions unless their vector spaces are compatible;
+changing models requires re-embedding the corpus.
 
 ### 3. Add documents and search
 
@@ -131,6 +189,9 @@ before running across hosts.
 | `GET /shards` | Configured shard URLs and current reachability. |
 | `GET /stats` | Aggregate document count, cache/search/write counters, and crawl queue counts. |
 | `GET /search?q=...&page=1&size=10` | Fan-out search and globally ranked, paginated results. Page size is 1-100; at most 1000 results can be requested in one query. |
+| `GET /semantic?q=...&page=1&size=10` | Embed the text query with configured Ollama and return cosine-similarity results. |
+| `GET /hybrid?q=...&alpha=0.7&page=1&size=10` | Combine BM25 and vector rankings with reciprocal-rank fusion. |
+| `POST /vector-search` | Search with a supplied vector: `{"vector":[0.12,0.34],"page":1,"size":10}`. |
 | `POST /documents` | Upsert 1-1000 documents: `{"documents":[{"id":"...","url":"...","title":"...","content":"..."}]}`. |
 | `POST /crawl` | Add 1-100 seed URLs: `{"urls":["https://example.org/"],"depth":0}`. |
 | `POST /internal/crawl/claim` | Worker-only lease claim. Requires `Authorization: Bearer <token>`. |
@@ -142,9 +203,11 @@ before running across hosts.
 |---|---|
 | `GET /health` | Shard process health. |
 | `GET /stats` | Local document count, weighted token length, and index generation. |
+| `GET /vector-stats` | Embedded document count, vector dimensions, and index generation. |
 | `GET /query-stats?q=...` | Local document frequencies and generation for the query terms. |
 | `POST /documents` | Shard-local document upsert. Normally use the coordinator instead. |
 | `POST /search` | Internal BM25 search using the coordinator's corpus-wide statistics. |
+| `POST /semantic-search` | Internal exact cosine-similarity search using a supplied vector. |
 
 Malformed input receives a 4xx response. A shard/coordinator dependency failure
 is reported explicitly rather than being presented as an empty successful
@@ -163,6 +226,9 @@ cmd/coordinator:
   -cache-entries   maximum in-memory query cache entries
   -cache-ttl       cache time-to-live
   -request-timeout shard request timeout
+  -ollama-url      optional Ollama base URL (empty disables text embedding)
+  -embedding-model Ollama embedding model (default all-minilm)
+  -embedding-timeout embedding request timeout
   -crawl-queue     durable crawl event log
   -crawl-max-depth maximum discovered-link depth
   -crawl-max-tasks maximum outstanding crawl tasks

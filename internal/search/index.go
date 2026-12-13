@@ -1,6 +1,8 @@
 package search
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -33,6 +35,12 @@ type QueryStats struct {
 	Generation        uint64         `json:"generation"`
 }
 
+type VectorStats struct {
+	DocumentCount int    `json:"document_count"`
+	Dimensions    int    `json:"dimensions"`
+	Generation    uint64 `json:"generation"`
+}
+
 type Hit struct {
 	Document model.Document `json:"document"`
 	Score    float64        `json:"score"`
@@ -50,16 +58,20 @@ type Index struct {
 	terms       map[string]documentTerms
 	postings    map[string]map[string]TermFrequency
 	docFreq     map[string]int
+	vectors     map[string][]float32
+	vectorDims  map[int]int
 	totalLength int64
 	generation  uint64
 }
 
 func NewIndex() *Index {
 	return &Index{
-		documents: make(map[string]model.Document),
-		terms:     make(map[string]documentTerms),
-		postings:  make(map[string]map[string]TermFrequency),
-		docFreq:   make(map[string]int),
+		documents:  make(map[string]model.Document),
+		terms:      make(map[string]documentTerms),
+		postings:   make(map[string]map[string]TermFrequency),
+		docFreq:    make(map[string]int),
+		vectors:    make(map[string][]float32),
+		vectorDims: make(map[int]int),
 	}
 }
 
@@ -72,13 +84,18 @@ func (i *Index) Upsert(doc model.Document) bool {
 	defer i.mu.Unlock()
 
 	if old, ok := i.documents[doc.ID]; ok {
-		if old == doc {
+		if sameDocument(old, doc) {
 			return false
 		}
 		i.removeDocumentTerms(doc.ID)
 	}
+	doc.Embedding = append([]float32(nil), doc.Embedding...)
 
 	i.documents[doc.ID] = doc
+	if len(doc.Embedding) > 0 {
+		i.vectors[doc.ID] = doc.Embedding
+		i.vectorDims[len(doc.Embedding)]++
+	}
 	i.terms[doc.ID] = documentTerms{title: titleTerms, body: bodyTerms, length: length}
 	i.totalLength += int64(length)
 	for term, frequency := range titleTerms {
@@ -108,6 +125,20 @@ func (i *Index) Upsert(doc model.Document) bool {
 	return true
 }
 
+func sameDocument(left, right model.Document) bool {
+	if left.ID != right.ID || left.URL != right.URL || left.Title != right.Title ||
+		left.Content != right.Content || !left.UpdatedAt.Equal(right.UpdatedAt) ||
+		len(left.Embedding) != len(right.Embedding) {
+		return false
+	}
+	for index := range left.Embedding {
+		if left.Embedding[index] != right.Embedding[index] {
+			return false
+		}
+	}
+	return true
+}
+
 func (i *Index) removeDocumentTerms(id string) {
 	oldTerms := i.terms[id]
 	i.totalLength -= int64(oldTerms.length)
@@ -120,6 +151,87 @@ func (i *Index) removeDocumentTerms(id string) {
 		}
 	}
 	delete(i.terms, id)
+	if oldVector, ok := i.vectors[id]; ok {
+		dimension := len(oldVector)
+		i.vectorDims[dimension]--
+		if i.vectorDims[dimension] == 0 {
+			delete(i.vectorDims, dimension)
+		}
+		delete(i.vectors, id)
+	}
+}
+
+func (i *Index) VectorStats() VectorStats {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	dimensions := 0
+	switch len(i.vectorDims) {
+	case 0:
+		dimensions = 0
+	case 1:
+		for dimension := range i.vectorDims {
+			dimensions = dimension
+		}
+	default:
+		dimensions = -1
+	}
+	return VectorStats{
+		DocumentCount: len(i.vectors),
+		Dimensions:    dimensions,
+		Generation:    i.generation,
+	}
+}
+
+func (i *Index) CanUpsertEmbedding(id string, dimensions int) error {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	for docID, vector := range i.vectors {
+		if docID != id && len(vector) != dimensions {
+			return fmt.Errorf("embedding dimension %d does not match shard dimension %d", dimensions, len(vector))
+		}
+	}
+	return nil
+}
+
+func (i *Index) SemanticSearch(queryVector []float32, limit int) ([]Hit, int, error) {
+	if err := model.ValidateEmbedding(queryVector); err != nil {
+		return nil, 0, err
+	}
+	if limit <= 0 {
+		return []Hit{}, 0, nil
+	}
+
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if len(i.vectorDims) > 1 {
+		return nil, 0, errors.New("shard contains vectors with inconsistent dimensions")
+	}
+	for dimensions := range i.vectorDims {
+		if dimensions != len(queryVector) {
+			return nil, 0, fmt.Errorf("query vector has %d dimensions, shard expects %d", len(queryVector), dimensions)
+		}
+	}
+
+	queryNorm := vectorNorm(queryVector)
+	hits := make([]Hit, 0, len(i.vectors))
+	for id, vector := range i.vectors {
+		score := cosineSimilarity(queryVector, queryNorm, vector)
+		document := i.documents[id]
+		document.Content = makeSnippet(document.Content, 320)
+		document.Embedding = nil
+		hits = append(hits, Hit{Document: document, Score: score})
+	}
+	total := len(hits)
+	sort.Slice(hits, func(a, b int) bool {
+		if hits[a].Score == hits[b].Score {
+			return hits[a].Document.ID < hits[b].Document.ID
+		}
+		return hits[a].Score > hits[b].Score
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits, total, nil
 }
 
 func (i *Index) QueryStats(query string) QueryStats {
@@ -175,6 +287,7 @@ func (i *Index) Search(query string, stats GlobalStats, limit int) ([]Hit, int) 
 	for id, score := range scores {
 		document := i.documents[id]
 		document.Content = makeSnippet(document.Content, 320)
+		document.Embedding = nil
 		hits = append(hits, Hit{Document: document, Score: score})
 	}
 	totalHits := len(hits)
@@ -212,6 +325,7 @@ func (i *Index) Get(id string) (model.Document, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	doc, ok := i.documents[id]
+	doc.Embedding = append([]float32(nil), doc.Embedding...)
 	return doc, ok
 }
 
@@ -243,6 +357,27 @@ func combinedTerms(title, body map[string]int) map[string]struct{} {
 		terms[term] = struct{}{}
 	}
 	return terms
+}
+
+func vectorNorm(vector []float32) float64 {
+	var sum float64
+	for _, value := range vector {
+		sum += float64(value) * float64(value)
+	}
+	return math.Sqrt(sum)
+}
+
+func cosineSimilarity(query []float32, queryNorm float64, document []float32) float64 {
+	var dot, documentNormSquared float64
+	for index, value := range query {
+		docValue := float64(document[index])
+		dot += float64(value) * docValue
+		documentNormSquared += docValue * docValue
+	}
+	if documentNormSquared == 0 {
+		return 0
+	}
+	return dot / (queryNorm * math.Sqrt(documentNormSquared))
 }
 
 func MergeQueryStats(stats []QueryStats, query string) GlobalStats {

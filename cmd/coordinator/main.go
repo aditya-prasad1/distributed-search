@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"distributed-search/internal/coordinator"
+	"distributed-search/internal/embedding"
 )
 
 func main() {
@@ -25,6 +26,9 @@ func main() {
 	crawlMaxDepth := flag.Int("crawl-max-depth", 2, "maximum discovered-link depth")
 	crawlMaxTasks := flag.Int("crawl-max-tasks", 100000, "maximum outstanding crawler tasks")
 	workerToken := flag.String("worker-token", os.Getenv("CRAWL_WORKER_TOKEN"), "shared secret for crawler workers (prefer CRAWL_WORKER_TOKEN)")
+	ollamaURL := flag.String("ollama-url", "", "optional Ollama URL for semantic embeddings")
+	embeddingModel := flag.String("embedding-model", "all-minilm", "Ollama embedding model name")
+	embeddingTimeout := flag.Duration("embedding-timeout", 30*time.Second, "maximum time per embedding request")
 	flag.Parse()
 
 	shards := make([]coordinator.Shard, 0)
@@ -39,11 +43,21 @@ func main() {
 		}
 		shards = append(shards, shard)
 	}
+	var embedder embedding.Embedder
+	if strings.TrimSpace(*ollamaURL) != "" {
+		client, err := embedding.NewOllamaClient(*ollamaURL, *embeddingModel, *embeddingTimeout)
+		if err != nil {
+			slog.Error("configure Ollama embeddings", "error", err)
+			os.Exit(2)
+		}
+		embedder = client
+	}
 	service, err := coordinator.New(coordinator.Config{
 		Shards: shards, CacheEntries: *cacheEntries,
 		CacheTTL: *cacheTTL, RequestLimit: *requestTimeout,
 		CrawlQueuePath: *crawlQueue, CrawlMaxDepth: *crawlMaxDepth,
 		CrawlMaxTasks: *crawlMaxTasks, WorkerToken: strings.TrimSpace(*workerToken),
+		Embedder: embedder,
 	})
 	if err != nil {
 		slog.Error("configure coordinator", "error", err)

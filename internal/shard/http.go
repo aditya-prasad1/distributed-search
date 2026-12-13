@@ -27,8 +27,10 @@ func NewHandler(store *Store) http.Handler {
 	handler.mux.HandleFunc("GET /health", handler.health)
 	handler.mux.HandleFunc("GET /stats", handler.stats)
 	handler.mux.HandleFunc("GET /query-stats", handler.queryStats)
+	handler.mux.HandleFunc("GET /vector-stats", handler.vectorStats)
 	handler.mux.HandleFunc("POST /documents", handler.upsertDocuments)
 	handler.mux.HandleFunc("POST /search", handler.search)
+	handler.mux.HandleFunc("POST /semantic-search", handler.semanticSearch)
 	return handler.mux
 }
 
@@ -51,6 +53,10 @@ func (h *Handler) queryStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.store.QueryStats(query))
+}
+
+func (h *Handler) vectorStats(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.store.VectorStats())
 }
 
 type documentsRequest struct {
@@ -135,6 +141,37 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"hits": hits, "total_hits": total})
+}
+
+type semanticSearchRequest struct {
+	Vector             []float32 `json:"vector"`
+	ExpectedGeneration uint64    `json:"expected_generation"`
+	Limit              int       `json:"limit"`
+}
+
+func (h *Handler) semanticSearch(w http.ResponseWriter, r *http.Request) {
+	var request semanticSearchRequest
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if err := model.ValidateEmbedding(request.Vector); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if request.Limit < 1 || request.Limit > maxSearchLimit {
+		writeError(w, http.StatusBadRequest, "limit must be between 1 and 10000")
+		return
+	}
+	hits, total, err := h.store.SemanticSearch(request.Vector, request.ExpectedGeneration, request.Limit)
+	if errors.Is(err, ErrStaleGeneration) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"hits": hits, "total_hits": total})

@@ -100,3 +100,36 @@ func TestStoreRejectsMalformedCompleteLogRecord(t *testing.T) {
 		t.Fatal("OpenStore succeeded with malformed complete record")
 	}
 }
+
+func TestStorePersistsEmbeddingsAndEnforcesShardDimensions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vectors.jsonl")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(model.Document{ID: "vector-a", Title: "related", Embedding: []float32{1, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(model.Document{ID: "vector-b", Title: "other", Embedding: []float32{0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(model.Document{ID: "bad-dimension", Title: "bad", Embedding: []float32{0, 0, 1}}); err == nil {
+		t.Fatal("store accepted a vector with inconsistent dimensions")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	stats := store.VectorStats()
+	if stats.DocumentCount != 2 || stats.Dimensions != 2 {
+		t.Fatalf("unexpected vector stats after replay: %+v", stats)
+	}
+	hits, total, err := store.SemanticSearch([]float32{1, 0}, stats.Generation, 10)
+	if err != nil || total != 2 || len(hits) != 2 || hits[0].Document.ID != "vector-a" {
+		t.Fatalf("restored semantic search returned hits=%+v total=%d err=%v", hits, total, err)
+	}
+}

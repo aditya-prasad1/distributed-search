@@ -18,6 +18,8 @@ by the reference projects.
 - Run a coordinator, multiple search shards, and crawler workers as separate
   processes that talk over HTTP.
 - Search all shards and return a globally ranked, paginated result set.
+- Optionally retrieve semantically related documents using stored vector
+  embeddings, and combine semantic and lexical rankings.
 - Keep indexed documents on disk so a shard can rebuild its search structures
   after a restart.
 - Make the request and data flows visible through small JSON APIs.
@@ -33,8 +35,8 @@ by the reference projects.
   polite, and a user must have permission to crawl the sites they submit.
 - A production-grade distributed consensus system or zero-downtime shard
   rebalancing.
-- Neural embeddings, semantic search, or an LLM. They add a model dependency
-  and operational cost; the initial search path is lexical BM25.
+- Generative AI answers or LLM-based summaries. Embeddings support retrieval;
+  the system does not generate answers.
 - Guaranteed exactly-once crawling. A worker can crash after fetching a page
   but before telling the coordinator, so leases and idempotent writes provide
   at-least-once delivery instead.
@@ -56,6 +58,12 @@ by the reference projects.
 - **BM25**: a statistical ranking formula that favors query words appearing
   often in a document, while discounting very common words and very long
   documents.
+- **Embedding**: a fixed-length numeric vector produced from text by an
+  embedding model. Similar text is expected to map to nearby vectors.
+- **Cosine similarity**: a measure of the angle between two vectors, used here
+  to rank semantic candidates.
+- **Reciprocal-rank fusion (RRF)**: a way to combine ranked lists by their
+  positions rather than comparing scores from different ranking systems.
 - **Crawler worker**: a process that claims a URL from the coordinator, fetches
   it, extracts its text and links, then reports the result.
 
@@ -242,11 +250,79 @@ would require local BM25 scores that are not comparable. A two-stage request
 costs an additional network round trip; correctness of distributed ranking is
 worth that latency for this educational implementation.
 
+### Semantic and vector retrieval
+
+Each document may carry an embedding. If the coordinator is configured with an
+Ollama URL, it embeds title plus content during ingestion when the caller did
+not supply a vector. It embeds text queries for semantic and hybrid search.
+The model name and timeout are configurable; the default model name is
+`all-minilm`. Ollama is optional, so a cluster without it continues to support
+BM25 and direct vector search. A caller can also supply document vectors at
+ingestion and query vectors to `POST /vector-search` without configuring an
+embedding service.
+
+The vectors are persisted in the existing JSONL document records and rebuilt
+into an in-memory map at shard startup. A shard checks that its stored
+embeddings have a consistent dimension. Vectors must contain between 1 and
+2048 finite values and cannot be all zero. At search time, the coordinator
+checks that all shards with vectors agree on the query dimension; using
+different model spaces in one collection is invalid even when their dimensions
+happen to match. Replacing the embedding model therefore requires re-embedding
+the corpus, not merely changing the coordinator flag.
+
+Each shard currently scores every embedded document with cosine similarity,
+sorts by score (then document ID), and returns its top candidates. This exact
+search is easy to understand and does not require a separate vector database,
+but its work grows with the number of vectors and their dimensions. It is
+therefore intended for an educational or modest corpus. An approximate nearest
+neighbor index (for example HNSW) can reduce query cost later, at the price of
+more memory, more complicated update/persistence behavior, and potentially
+approximate results. Embeddings are omitted from API search hits to avoid
+unnecessarily large responses.
+
+Text embedding is deliberately provided by a local Ollama service rather than
+bundling a model or silently calling a hosted API. That keeps model execution
+and document text under the operator's control and makes the dependency
+optional. The trade-off is that an operator must install the model, allow
+inference latency, and monitor Ollama. If embedding generation fails, the
+coordinator returns an explicit error; it does not pretend the document was
+embedded or silently fall back to keyword-only results. Existing BM25 search
+does not depend on Ollama.
+
+### Hybrid ranking with reciprocal-rank fusion
+
+BM25 scores and cosine similarities are not calibrated to the same numeric
+scale. Adding or averaging those raw numbers would make ranking depend on
+arbitrary scoring ranges. Hybrid search therefore combines ranks using
+weighted reciprocal-rank fusion:
+
+```text
+hybridScore(document) =
+  alpha * 1 / (60 + keywordRank) +
+  (1 - alpha) * 1 / (60 + semanticRank)
+```
+
+Missing from a ranking list means that the document contributes nothing from
+that list. `alpha` is the keyword share, constrained to 0..1 and defaulting to
+0.7. The fixed rank constant of 60 reduces the influence of small rank
+differences and is not exposed as a tuning option. With `alpha=1` ranking is
+lexical; with `alpha=0` it is semantic. RRF gives a predictable fusion without
+claiming that the raw BM25 and cosine scores are comparable.
+
+Each search path supplies up to `page * size` candidates per shard before the
+coordinator fuses and paginates. `candidate_count` in the hybrid response is
+the size of the retrieved union, not the total number of all possible
+documents in that union. `keyword_total_hits` and `vector_document_count` are
+reported separately because the exact union count is not calculated by
+fetching every candidate from every shard. This bounded candidate strategy
+keeps network and memory use controlled but can omit a document whose rank is
+below the per-shard candidate window.
+
 ### Persistence
 
 Each shard writes accepted document upserts to an append-only JSON Lines file.
 At startup it replays that log to restore its documents and rebuild the
-inverted index.
+inverted and vector indexes.
 
 **Why an append-only log?** It is easy to inspect, portable, and avoids adding
 a database server. It also makes the durable source of truth distinct from the
@@ -254,9 +330,10 @@ rebuildable in-memory index.
 
 **What is the cost?** Startup time grows with the log, repeated updates occupy
 space, and a crash during a partial final line requires recovery logic. This is
-not the storage format for a large search corpus. Compaction, checksums,
-snapshots, or a database should be considered when restart time or disk usage
-becomes measurable.
+not the storage format for a large search corpus. Vector data also increases
+each record's size and index memory usage. Compaction, checksums, snapshots, or
+a database should be considered when restart time or disk usage becomes
+measurable.
 
 ## 5. Sharding and coordinator
 
@@ -319,6 +396,9 @@ handlers and should be treated as a versioned public contract.
 | `GET /shards` | List configured shards and their observed health. |
 | `GET /stats` | Report aggregate document/shard/crawl/cache counters. |
 | `GET /search?q=...&page=1&size=10` | Search all shards and return globally ranked results. |
+| `GET /semantic?q=...&page=1&size=10` | Embed a text query with configured Ollama and rank by cosine similarity. |
+| `POST /vector-search` | Rank by a caller-supplied embedding without needing Ollama. |
+| `GET /hybrid?q=...&alpha=0.7&page=1&size=10` | Fuse lexical and semantic ranked lists using weighted RRF. |
 | `POST /documents` | Validate and route one or more documents to their owning shards. |
 | `POST /crawl` | Add seed URLs to the crawl queue. |
 | `POST /internal/crawl/claim` | Authenticated crawler-worker task claim. |
@@ -330,9 +410,11 @@ handlers and should be treated as a versioned public contract.
 |---|---|
 | `GET /health` | Confirm the shard process can serve requests. |
 | `GET /stats` | Report local document and index statistics. |
+| `GET /vector-stats` | Report embedded document count, dimension, and index generation. |
 | `POST /documents` | Idempotently upsert documents owned by this shard. |
 | `GET /query-stats?q=...` | Return query term frequencies and index generation. |
 | `POST /search` | Search with coordinator-provided global BM25 statistics. |
+| `POST /semantic-search` | Return exact cosine-similarity matches for a supplied vector. |
 
 The shard search response includes both the requested top hits and `total_hits`,
 the count of all matching documents on that shard before the result limit is
@@ -486,7 +568,8 @@ cannot be opened; they should not pretend to be healthy with an empty index.
 | Redis | Shared cache, mature eviction and atomic operations | One more service; local bounded cache is adequate for one coordinator. |
 | etcd | Dynamic discovery and consistent configuration | A consensus cluster is more complexity than a static shard list needs. |
 | PageRank | Captures link authority, complements text relevance | Requires a graph, iterative computation, and a stable crawl corpus; defer until lexical search works. |
-| Vector search | Finds semantically related wording | Requires embeddings, model lifecycle, vector storage, and a tested fusion policy. |
+| Approximate vector index (HNSW, etc.) | Avoids scoring every stored vector | Exact cosine scans are simpler to inspect for a modest corpus; revisit when measured query cost warrants ANN's memory and persistence complexity. |
+| Hosted embedding API | Avoids local model installation | Sends document/query text to a third party and adds network/vendor dependencies; Ollama keeps the default embedding workflow local and optional. |
 | Consistent hashing | Less data movement when shard count changes | More placement complexity; the first version requires a rebuild/repartition on membership change. |
 | Browser-based crawling | Can index JavaScript-rendered pages | Heavy runtime, greater attack surface, and larger resource requirements. |
 
@@ -504,6 +587,8 @@ Tests should verify observable behavior, not just internal constants:
 
 - Tokenization and BM25 ordering, including title boosts and deterministic ties.
 - Index upserts, persisted reloads, and malformed/incomplete log recovery.
+- Embedding validation, vector persistence, cosine ranking, dimension
+  consistency, and weighted hybrid-rank behavior.
 - Shard request validation, statistics, generation checks, and search results.
 - Coordinator partitioning, parallel fan-out, global statistics, pagination,
   cache expiry/invalidation, and explicit partial-failure behavior.
@@ -536,8 +621,12 @@ Revisit the design when one of these becomes true:
   process, or use a shared database/service.
 - **Search relevance is poor:** evaluate analyzers, stemming, phrase support,
   field-specific scoring, click feedback, and PageRank on a labeled query set.
-- **Users expect semantic matches:** add an embedding provider and hybrid
-  ranking only after measuring a representative corpus.
+- **Exact vector scans become slow or memory-heavy:** benchmark an approximate
+  nearest-neighbor index or a dedicated vector store against representative
+  corpus sizes and recall requirements.
+- **Embedding quality is inadequate:** evaluate models on a labeled query set.
+  Changing models requires rebuilding vectors and must be planned as an index
+  migration because same-dimensional models are not necessarily compatible.
 - **Crawled sites require strict rate controls:** coordinate per-host permits
   across worker processes and add an operator-visible crawl policy.
 

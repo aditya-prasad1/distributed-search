@@ -100,6 +100,12 @@ func (s Shard) Stats(ctx context.Context) (search.QueryStats, error) {
 	}, err
 }
 
+func (s Shard) VectorStats(ctx context.Context) (search.VectorStats, error) {
+	var response search.VectorStats
+	err := s.getJSON(ctx, "/vector-stats", &response)
+	return response, err
+}
+
 func (s Shard) QueryStats(ctx context.Context, query string) (search.QueryStats, error) {
 	target := s.URL + "/query-stats?q=" + url.QueryEscape(query)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -127,6 +133,20 @@ func (s Shard) Search(ctx context.Context, query string, stats search.GlobalStat
 	var response shardSearchResponse
 	err := s.postJSON(ctx, "/search", shardSearchRequest{
 		Query: query, Stats: stats, ExpectedGeneration: generation, Limit: limit,
+	}, &response)
+	return response, err
+}
+
+type shardSemanticSearchRequest struct {
+	Vector             []float32 `json:"vector"`
+	ExpectedGeneration uint64    `json:"expected_generation"`
+	Limit              int       `json:"limit"`
+}
+
+func (s Shard) SemanticSearch(ctx context.Context, vector []float32, generation uint64, limit int) (shardSearchResponse, error) {
+	var response shardSearchResponse
+	err := s.postJSON(ctx, "/semantic-search", shardSemanticSearchRequest{
+		Vector: vector, ExpectedGeneration: generation, Limit: limit,
 	}, &response)
 	return response, err
 }

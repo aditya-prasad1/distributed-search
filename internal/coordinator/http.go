@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,6 +30,9 @@ func NewHandler(coordinator *Coordinator) http.Handler {
 	handler.mux.HandleFunc("GET /shards", handler.shards)
 	handler.mux.HandleFunc("GET /stats", handler.stats)
 	handler.mux.HandleFunc("GET /search", handler.search)
+	handler.mux.HandleFunc("GET /semantic", handler.semanticSearch)
+	handler.mux.HandleFunc("GET /hybrid", handler.hybridSearch)
+	handler.mux.HandleFunc("POST /vector-search", handler.vectorSearch)
 	handler.mux.HandleFunc("POST /documents", handler.documents)
 	handler.mux.HandleFunc("POST /crawl", handler.enqueueCrawl)
 	handler.mux.HandleFunc("POST /internal/crawl/claim", handler.claimCrawl)
@@ -83,6 +87,93 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) semanticSearch(w http.ResponseWriter, r *http.Request) {
+	page, size, ok := readPageSize(w, r)
+	if !ok {
+		return
+	}
+	response, err := h.coordinator.SemanticSearch(r.Context(), r.URL.Query().Get("q"), page, size)
+	if err != nil {
+		writeSearchError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) vectorSearch(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Vector []float32 `json:"vector"`
+		Page   int       `json:"page"`
+		Size   int       `json:"size"`
+	}
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if request.Page == 0 {
+		request.Page = 1
+	}
+	if request.Size == 0 {
+		request.Size = 10
+	}
+	response, err := h.coordinator.VectorSearch(r.Context(), request.Vector, request.Page, request.Size)
+	if err != nil {
+		writeSearchError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) hybridSearch(w http.ResponseWriter, r *http.Request) {
+	page, size, ok := readPageSize(w, r)
+	if !ok {
+		return
+	}
+	weight := 0.7
+	if rawWeight := r.URL.Query().Get("alpha"); rawWeight != "" {
+		parsed, err := strconv.ParseFloat(rawWeight, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "alpha must be a number between 0 and 1"})
+			return
+		}
+		weight = parsed
+	}
+	response, err := h.coordinator.HybridSearch(r.Context(), r.URL.Query().Get("q"), page, size, weight)
+	if err != nil {
+		writeSearchError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func readPageSize(w http.ResponseWriter, r *http.Request) (int, int, bool) {
+	page, err := parseQueryInt(r.URL.Query().Get("page"), 1, maxSearchPage)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "page must be an integer between 1 and 1000"})
+		return 0, 0, false
+	}
+	size, err := parseQueryInt(r.URL.Query().Get("size"), 10, maxSearchSize)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "size must be an integer between 1 and 100"})
+		return 0, 0, false
+	}
+	if page*size > maxSearchResults {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "page times size cannot exceed 1000"})
+		return 0, 0, false
+	}
+	return page, size, true
+}
+
+func writeSearchError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, ErrShardUnavailable) || errors.Is(err, ErrSemanticDisabled) ||
+		errors.Is(err, ErrEmbeddingUnavailable) {
+		status = http.StatusServiceUnavailable
+	} else if errors.Is(err, ErrStaleShard) {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
 func (h *Handler) documents(w http.ResponseWriter, r *http.Request) {

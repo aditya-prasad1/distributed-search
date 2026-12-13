@@ -97,3 +97,47 @@ func TestCrawlerWorkerRoutesRequireBearerToken(t *testing.T) {
 		t.Fatalf("authorized claim status = %d, want 200", authorized.Code)
 	}
 }
+
+func TestSemanticHybridAndExplicitVectorRoutes(t *testing.T) {
+	service := testCoordinator(t, 2)
+	service.embedder = testEmbedder(func(string) []float32 { return []float32{1, 0} })
+	if err := service.Upsert(context.Background(), model.Document{ID: "vector-doc", Title: "semantic"}); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandler(service)
+
+	for _, target := range []string{
+		"/semantic?q=related%20idea",
+		"/hybrid?q=semantic&alpha=0.4",
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+		if response.Code != http.StatusOK {
+			t.Errorf("GET %s status=%d body=%s", target, response.Code, response.Body.String())
+		}
+	}
+
+	body := `{"vector":[1,0],"page":1,"size":10}`
+	vectorRequest := httptest.NewRequest(http.MethodPost, "/vector-search", bytes.NewBufferString(body))
+	vectorRequest.Header.Set("Content-Type", "application/json")
+	vectorResponse := httptest.NewRecorder()
+	handler.ServeHTTP(vectorResponse, vectorRequest)
+	if vectorResponse.Code != http.StatusOK {
+		t.Fatalf("POST /vector-search status=%d body=%s", vectorResponse.Code, vectorResponse.Body.String())
+	}
+
+	invalidWeight := httptest.NewRecorder()
+	handler.ServeHTTP(invalidWeight, httptest.NewRequest(http.MethodGet, "/hybrid?q=semantic&alpha=NaN", nil))
+	if invalidWeight.Code != http.StatusBadRequest {
+		t.Fatalf("invalid hybrid alpha status=%d, want 400", invalidWeight.Code)
+	}
+}
+
+func TestSemanticRouteExplainsMissingOllamaConfiguration(t *testing.T) {
+	handler := NewHandler(testCoordinator(t, 1))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/semantic?q=meaning", nil))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /semantic status=%d, want 503", response.Code)
+	}
+}

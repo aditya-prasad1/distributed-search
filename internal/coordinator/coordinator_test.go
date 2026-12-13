@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,12 @@ import (
 	"distributed-search/internal/search"
 	"distributed-search/internal/shard"
 )
+
+type testEmbedder func(string) []float32
+
+func (e testEmbedder) Embed(_ context.Context, text string) ([]float32, error) {
+	return e(text), nil
+}
 
 func testCoordinator(t *testing.T, shardCount int) *Coordinator {
 	t.Helper()
@@ -127,5 +134,67 @@ func TestSearchIndexScoresAllTermsAndReturnsTotalBeforeLimit(t *testing.T) {
 	hits, total := index.Search("alpha beta", global, 1)
 	if total != 2 || len(hits) != 1 || hits[0].Document.ID != "matching" {
 		t.Fatalf("BM25 search = hits %v, total %d", hits, total)
+	}
+}
+
+func TestCoordinatorSemanticAndHybridSearch(t *testing.T) {
+	service := testCoordinator(t, 3)
+	service.embedder = testEmbedder(func(text string) []float32 {
+		if strings.Contains(text, "near concept") || strings.TrimSpace(text) == "feline" {
+			return []float32{1, 0}
+		}
+		return []float32{0, 1}
+	})
+	for _, doc := range []model.Document{
+		{ID: "semantic-match", Title: "near concept", Content: "animal family"},
+		{ID: "keyword-match", Title: "feline guide", Content: "feline"},
+	} {
+		if err := service.Upsert(context.Background(), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	semantic, err := service.SemanticSearch(context.Background(), "feline", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if semantic.TotalHits != 2 || len(semantic.Results) != 2 || semantic.Results[0].Document.ID != "semantic-match" {
+		t.Fatalf("semantic search returned %+v", semantic)
+	}
+	if len(semantic.Results[0].Document.Embedding) != 0 {
+		t.Fatal("semantic response exposed stored embedding vectors")
+	}
+
+	hybrid, err := service.HybridSearch(context.Background(), "feline", 1, 10, 0.3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hybrid.CandidateCount != 2 || hybrid.KeywordTotalHits != 1 ||
+		hybrid.VectorDocumentCount != 2 || len(hybrid.Results) != 2 ||
+		hybrid.Results[0].Document.ID != "keyword-match" {
+		t.Fatalf("hybrid search returned %+v", hybrid)
+	}
+
+	semanticWeighted, err := service.HybridSearch(context.Background(), "feline", 1, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(semanticWeighted.Results) != 2 || semanticWeighted.Results[0].Document.ID != "semantic-match" {
+		t.Fatalf("semantic-weighted hybrid search returned %+v", semanticWeighted.Results)
+	}
+}
+
+func TestCoordinatorSemanticSearchRequiresEmbedderAndValidVectorDimensions(t *testing.T) {
+	service := testCoordinator(t, 1)
+	if _, err := service.SemanticSearch(context.Background(), "query", 1, 10); !errors.Is(err, ErrSemanticDisabled) {
+		t.Fatalf("SemanticSearch without embedder error=%v, want ErrSemanticDisabled", err)
+	}
+	service.embedder = testEmbedder(func(string) []float32 { return []float32{1, 0} })
+	if err := service.Upsert(context.Background(), model.Document{ID: "doc", Title: "vector"}); err != nil {
+		t.Fatal(err)
+	}
+	service.embedder = testEmbedder(func(string) []float32 { return []float32{1, 0, 0} })
+	if _, err := service.SemanticSearch(context.Background(), "query", 1, 10); err == nil {
+		t.Fatal("SemanticSearch accepted a vector dimension different from indexed documents")
 	}
 }

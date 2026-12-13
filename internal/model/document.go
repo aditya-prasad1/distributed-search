@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ type Document struct {
 	URL       string    `json:"url"`
 	Title     string    `json:"title"`
 	Content   string    `json:"content"`
+	Embedding []float32 `json:"embedding,omitempty"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
@@ -25,6 +27,12 @@ func NormalizeDocument(doc Document) (Document, error) {
 	doc.Title = strings.TrimSpace(doc.Title)
 	doc.Content = strings.TrimSpace(doc.Content)
 	doc.ID = strings.TrimSpace(doc.ID)
+	if len(doc.Embedding) > 0 {
+		if err := ValidateEmbedding(doc.Embedding); err != nil {
+			return Document{}, fmt.Errorf("%w: %v", ErrInvalidDocument, err)
+		}
+		doc.Embedding = append([]float32(nil), doc.Embedding...)
+	}
 
 	if len(doc.ID) > 256 || len(doc.URL) > 4096 || len(doc.Title) > 16*1024 || len(doc.Content) > 2*1024*1024 {
 		return Document{}, fmt.Errorf("%w: a field exceeds its maximum size", ErrInvalidDocument)
@@ -46,6 +54,23 @@ func NormalizeDocument(doc Document) (Document, error) {
 		doc.UpdatedAt = time.Now().UTC()
 	}
 	return doc, nil
+}
+
+func ValidateEmbedding(vector []float32) error {
+	if len(vector) == 0 || len(vector) > 2048 {
+		return errors.New("embedding must contain between 1 and 2048 dimensions")
+	}
+	var normSquared float64
+	for _, value := range vector {
+		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+			return errors.New("embedding values must be finite")
+		}
+		normSquared += float64(value) * float64(value)
+	}
+	if normSquared < 1e-12 {
+		return errors.New("embedding vector must not be all zero")
+	}
+	return nil
 }
 
 func CanonicalizeURL(rawURL string) (string, error) {

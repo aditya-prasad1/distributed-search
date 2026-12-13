@@ -61,6 +61,15 @@ func (s *Store) replay() error {
 				}
 				return fmt.Errorf("decode shard document log at byte %d: %w", offset, err)
 			}
+			doc, err := model.NormalizeDocument(doc)
+			if err != nil {
+				return fmt.Errorf("validate shard document log at byte %d: %w", offset, err)
+			}
+			if len(doc.Embedding) > 0 {
+				if err := s.index.CanUpsertEmbedding(doc.ID, len(doc.Embedding)); err != nil {
+					return fmt.Errorf("validate shard embedding dimensions at byte %d: %w", offset, err)
+				}
+			}
 			s.index.Upsert(doc)
 			offset += int64(len(line))
 			if readErr == io.EOF && !terminated {
@@ -98,8 +107,14 @@ func (s *Store) Upsert(input model.Document) (bool, error) {
 	if s.file == nil {
 		return false, errors.New("shard store is closed")
 	}
+	if len(doc.Embedding) > 0 {
+		if err := s.index.CanUpsertEmbedding(doc.ID, len(doc.Embedding)); err != nil {
+			return false, err
+		}
+	}
 	if existing, ok := s.index.Get(doc.ID); ok &&
-		existing.URL == doc.URL && existing.Title == doc.Title && existing.Content == doc.Content {
+		existing.URL == doc.URL && existing.Title == doc.Title && existing.Content == doc.Content &&
+		sameEmbedding(existing.Embedding, doc.Embedding) {
 		return false, nil
 	}
 	if input.UpdatedAt.IsZero() {
@@ -132,6 +147,18 @@ func (s *Store) Upsert(input model.Document) (bool, error) {
 	return s.index.Upsert(doc), nil
 }
 
+func sameEmbedding(left, right []float32) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) QueryStats(query string) search.QueryStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -142,6 +169,22 @@ func (s *Store) Stats() search.QueryStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.index.Stats()
+}
+
+func (s *Store) VectorStats() search.VectorStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.index.VectorStats()
+}
+
+func (s *Store) SemanticSearch(vector []float32, generation uint64, limit int) ([]search.Hit, int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	current := s.index.Stats()
+	if current.Generation != generation {
+		return nil, 0, ErrStaleGeneration
+	}
+	return s.index.SemanticSearch(vector, limit)
 }
 
 func (s *Store) Search(query string, stats search.GlobalStats, generation uint64, limit int) ([]search.Hit, int, error) {
