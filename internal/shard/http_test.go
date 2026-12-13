@@ -58,13 +58,14 @@ func TestShardHTTPIngestsAndSearchesWithGenerationCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	var result struct {
-		Hits []search.Hit `json:"hits"`
+		Hits      []search.Hit `json:"hits"`
+		TotalHits int          `json:"total_hits"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
 		t.Fatal(err)
 	}
 	response.Body.Close()
-	if response.StatusCode != http.StatusOK || len(result.Hits) != 1 || result.Hits[0].Document.ID != "doc-1" {
+	if response.StatusCode != http.StatusOK || len(result.Hits) != 1 || result.TotalHits != 1 || result.Hits[0].Document.ID != "doc-1" {
 		t.Fatalf("POST /search status=%d hits=%+v", response.StatusCode, result.Hits)
 	}
 

@@ -17,9 +17,9 @@ func TestIndexUsesTitleBoostAndStableTieBreak(t *testing.T) {
 		AverageDocLength:  float64(local.TotalDocLength) / float64(local.DocumentCount),
 		DocumentFrequency: local.DocumentFrequency,
 	}
-	hits := index.Search("distributed", global, 10)
-	if len(hits) != 2 {
-		t.Fatalf("Search returned %d hits, want 2", len(hits))
+	hits, total := index.Search("distributed", global, 1)
+	if len(hits) != 1 || total != 2 {
+		t.Fatalf("Search returned %d hits and %d total hits, want 1 hit and 2 total", len(hits), total)
 	}
 	if hits[0].Document.ID != "title" {
 		t.Fatalf("title match ranked first as %q, want title", hits[0].Document.ID)
@@ -33,7 +33,10 @@ func TestIndexUsesTitleBoostAndStableTieBreak(t *testing.T) {
 		AverageDocLength:  float64(local.TotalDocLength) / float64(local.DocumentCount),
 		DocumentFrequency: local.DocumentFrequency,
 	}
-	hits = index.Search("distributed", global, 10)
+	hits, total = index.Search("distributed", global, 10)
+	if total != 2 {
+		t.Fatalf("Search returned %d total hits, want 2", total)
+	}
 	if hits[0].Document.ID != "tie-a" || hits[1].Document.ID != "tie-b" {
 		t.Fatalf("equal scores were not sorted by ID: %#v", hits)
 	}

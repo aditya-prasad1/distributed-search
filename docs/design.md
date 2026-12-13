@@ -318,6 +318,11 @@ handlers and should be treated as a versioned public contract.
 | `GET /query-stats?q=...` | Return query term frequencies and index generation. |
 | `POST /search` | Search with coordinator-provided global BM25 statistics. |
 
+The shard search response includes both the requested top hits and `total_hits`,
+the count of all matching documents on that shard before the result limit is
+applied. The coordinator can sum this value across shards while still merging
+only the top candidates needed for the requested page.
+
 Search uses bounded `page` and `size` values. Inputs are validated and malformed
 requests receive explicit 4xx responses. Service failures receive 5xx responses
 with a useful error body, but internal stack traces and credentials are not

@@ -128,7 +128,7 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	hits, err := h.store.Search(request.Query, request.Stats, request.ExpectedGeneration, request.Limit)
+	hits, total, err := h.store.Search(request.Query, request.Stats, request.ExpectedGeneration, request.Limit)
 	if errors.Is(err, ErrStaleGeneration) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
@@ -137,7 +137,7 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"hits": hits})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"hits": hits, "total_hits": total})
 }
 
 func readQuery(w http.ResponseWriter, r *http.Request) (string, bool) {

@@ -144,14 +144,15 @@ func (s *Store) Stats() search.QueryStats {
 	return s.index.Stats()
 }
 
-func (s *Store) Search(query string, stats search.GlobalStats, generation uint64, limit int) ([]search.Hit, error) {
+func (s *Store) Search(query string, stats search.GlobalStats, generation uint64, limit int) ([]search.Hit, int, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	current := s.index.Stats()
 	if current.Generation != generation {
-		return nil, ErrStaleGeneration
+		return nil, 0, ErrStaleGeneration
 	}
-	return s.index.Search(query, stats, limit), nil
+	hits, total := s.index.Search(query, stats, limit)
+	return hits, total, nil
 }
 
 func (s *Store) Close() error {

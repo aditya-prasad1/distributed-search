@@ -139,13 +139,13 @@ func (i *Index) QueryStats(query string) QueryStats {
 	}
 }
 
-func (i *Index) Search(query string, stats GlobalStats, limit int) []Hit {
+func (i *Index) Search(query string, stats GlobalStats, limit int) ([]Hit, int) {
 	if limit <= 0 {
-		return []Hit{}
+		return []Hit{}, 0
 	}
 	queryTerms := uniqueTerms(query)
 	if len(queryTerms) == 0 {
-		return []Hit{}
+		return []Hit{}, 0
 	}
 
 	i.mu.RLock()
@@ -175,6 +175,7 @@ func (i *Index) Search(query string, stats GlobalStats, limit int) []Hit {
 	for id, score := range scores {
 		hits = append(hits, Hit{Document: i.documents[id], Score: score})
 	}
+	totalHits := len(hits)
 	sort.Slice(hits, func(a, b int) bool {
 		if hits[a].Score == hits[b].Score {
 			return hits[a].Document.ID < hits[b].Document.ID
@@ -184,7 +185,7 @@ func (i *Index) Search(query string, stats GlobalStats, limit int) []Hit {
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
-	return hits
+	return hits, totalHits
 }
 
 func (i *Index) Stats() QueryStats {

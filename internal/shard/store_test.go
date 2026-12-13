@@ -49,7 +49,7 @@ func TestStorePersistsDocumentsAndSkipsIdenticalUpserts(t *testing.T) {
 		t.Fatalf("document was not restored from log: %+v", stats)
 	}
 	global := search.MergeQueryStats([]search.QueryStats{stats}, "distributed")
-	hits, err := store.Search("distributed", global, stats.Generation, 10)
+	hits, _, err := store.Search("distributed", global, stats.Generation, 10)
 	if err != nil || len(hits) != 1 || hits[0].Document.Title != "Search" {
 		t.Fatalf("restored document could not be searched: hits=%+v err=%v", hits, err)
 	}
