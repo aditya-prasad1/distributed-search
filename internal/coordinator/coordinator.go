@@ -5,10 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"math"
-	"net"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,16 +32,24 @@ type Coordinator struct {
 	requestLimit time.Duration
 	searches     atomic.Uint64
 	writes       atomic.Uint64
+	flightMu     sync.Mutex
+	flights      map[string]*searchFlight
+}
+
+type searchFlight struct {
+	done     chan struct{}
+	response SearchResponse
+	err      error
 }
 
 type SearchResponse struct {
-	Query      string        `json:"query"`
-	TotalHits  int           `json:"total_hits"`
-	Page       int           `json:"page"`
-	Size       int           `json:"size"`
-	Results    []search.Hit  `json:"results"`
-	Took       time.Duration `json:"took"`
-	Cache      bool          `json:"cache"`
+	Query     string        `json:"query"`
+	TotalHits int           `json:"total_hits"`
+	Page      int           `json:"page"`
+	Size      int           `json:"size"`
+	Results   []search.Hit  `json:"results"`
+	Took      time.Duration `json:"took"`
+	Cache     bool          `json:"cache"`
 }
 
 func New(config Config) (*Coordinator, error) {
@@ -58,6 +63,7 @@ func New(config Config) (*Coordinator, error) {
 		shards:       append([]Shard(nil), config.Shards...),
 		cache:        newQueryCache(config.CacheEntries, config.CacheTTL),
 		requestLimit: config.RequestLimit,
+		flights:      make(map[string]*searchFlight),
 	}, nil
 }
 
@@ -77,6 +83,23 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 		response.Cache = true
 		return response, nil
 	}
+	c.flightMu.Lock()
+	if flight := c.flights[key]; flight != nil {
+		c.flightMu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return SearchResponse{}, flight.err
+			}
+			flight.response.Cache = true
+			return flight.response, nil
+		case <-ctx.Done():
+			return SearchResponse{}, ctx.Err()
+		}
+	}
+	flight := &searchFlight{done: make(chan struct{})}
+	c.flights[key] = flight
+	c.flightMu.Unlock()
 
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, c.requestLimit)
@@ -90,11 +113,21 @@ func (c *Coordinator) Search(ctx context.Context, query string, page, size int) 
 		}
 	}
 	if err != nil {
+		c.flightMu.Lock()
+		flight.err = err
+		delete(c.flights, key)
+		close(flight.done)
+		c.flightMu.Unlock()
 		return SearchResponse{}, err
 	}
 	response.Took = time.Since(start)
 	c.searches.Add(1)
 	c.cache.Set(key, response)
+	c.flightMu.Lock()
+	flight.response = response
+	delete(c.flights, key)
+	close(flight.done)
+	c.flightMu.Unlock()
 	return response, nil
 }
 
@@ -113,7 +146,8 @@ func (c *Coordinator) searchOnce(ctx context.Context, query string, page, size i
 		return shard.Search(ctx, query, global, stats[index].Generation, limit)
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "HTTP 409") {
+		var httpErr *HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
 			return SearchResponse{}, fmt.Errorf("%w: %v", ErrStaleShard, err)
 		}
 		return SearchResponse{}, fmt.Errorf("%w: %v", ErrShardUnavailable, err)
@@ -151,9 +185,9 @@ func parallelMap[T any, R any](items []T, operation func(T) (R, error)) ([]R, er
 
 func parallelMapIndexed[T any, R any](items []T, operation func(int, T) (R, error)) ([]R, error) {
 	type outcome struct {
-		index  int
-		value  R
-		err    error
+		index int
+		value R
+		err   error
 	}
 	results := make([]R, len(items))
 	outcomes := make(chan outcome, len(items))
@@ -222,15 +256,15 @@ func (c *Coordinator) ShardStatuses(ctx context.Context) []ShardStatus {
 }
 
 type AggregateStats struct {
-	ShardCount   int           `json:"shard_count"`
-	HealthyShards int          `json:"healthy_shards"`
-	DocumentCount int          `json:"document_count"`
-	Searches      uint64        `json:"searches"`
-	Writes        uint64        `json:"writes"`
-	CacheHits     uint64        `json:"cache_hits"`
-	CacheMisses   uint64        `json:"cache_misses"`
-	CacheEntries  int           `json:"cache_entries"`
-	Timestamp     time.Time     `json:"timestamp"`
+	ShardCount    int       `json:"shard_count"`
+	HealthyShards int       `json:"healthy_shards"`
+	DocumentCount int       `json:"document_count"`
+	Searches      uint64    `json:"searches"`
+	Writes        uint64    `json:"writes"`
+	CacheHits     uint64    `json:"cache_hits"`
+	CacheMisses   uint64    `json:"cache_misses"`
+	CacheEntries  int       `json:"cache_entries"`
+	Timestamp     time.Time `json:"timestamp"`
 }
 
 func (c *Coordinator) Stats(ctx context.Context) (AggregateStats, error) {
@@ -268,22 +302,4 @@ func (c *Coordinator) Health(ctx context.Context) (int, []ShardStatus) {
 		return http.StatusOK, statuses
 	}
 	return http.StatusServiceUnavailable, statuses
-}
-
-func ValidateShardAddress(rawURL string) error {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return err
-	}
-	host := parsed.Hostname()
-	if host == "" {
-		return errors.New("shard URL must include a host")
-	}
-	if ip := net.ParseIP(host); ip != nil && (ip.IsUnspecified() || ip.IsMulticast()) {
-		return errors.New("shard URL must not use unspecified or multicast IP")
-	}
-	if math.IsNaN(float64(len(rawURL))) {
-		return errors.New("invalid shard URL")
-	}
-	return nil
 }

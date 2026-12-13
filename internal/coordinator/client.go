@@ -88,9 +88,9 @@ func (s Shard) Health(ctx context.Context) error {
 
 func (s Shard) Stats(ctx context.Context) (search.QueryStats, error) {
 	var response struct {
-		DocumentCount     int    `json:"document_count"`
-		TotalDocLength    int64  `json:"total_document_length"`
-		Generation        uint64 `json:"generation"`
+		DocumentCount  int    `json:"document_count"`
+		TotalDocLength int64  `json:"total_document_length"`
+		Generation     uint64 `json:"generation"`
 	}
 	err := s.getJSON(ctx, "/stats", &response)
 	return search.QueryStats{
