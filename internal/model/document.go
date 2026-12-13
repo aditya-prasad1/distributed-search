@@ -26,6 +26,9 @@ func NormalizeDocument(doc Document) (Document, error) {
 	doc.Content = strings.TrimSpace(doc.Content)
 	doc.ID = strings.TrimSpace(doc.ID)
 
+	if len(doc.ID) > 256 || len(doc.URL) > 4096 || len(doc.Title) > 16*1024 || len(doc.Content) > 2*1024*1024 {
+		return Document{}, fmt.Errorf("%w: a field exceeds its maximum size", ErrInvalidDocument)
+	}
 	if doc.URL != "" {
 		canonicalURL, err := CanonicalizeURL(doc.URL)
 		if err != nil {

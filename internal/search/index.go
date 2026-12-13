@@ -197,6 +197,13 @@ func (i *Index) Stats() QueryStats {
 	}
 }
 
+func (i *Index) Get(id string) (model.Document, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	doc, ok := i.documents[id]
+	return doc, ok
+}
+
 func countTerms(text string) map[string]int {
 	counts := make(map[string]int)
 	for _, term := range Tokenize(text) {
